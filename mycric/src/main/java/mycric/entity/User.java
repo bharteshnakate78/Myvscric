@@ -1,18 +1,18 @@
 package mycric.entity;
 
+import java.util.Set;
+import java.util.HashSet;
+import jakarta.persistence.ManyToMany;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.JoinTable;
+import jakarta.persistence.JoinColumn;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 
 @Entity
-@Table(
-    name = "users",
-    uniqueConstraints = {
-        @UniqueConstraint(
-            name = "uk_users_email",
-            columnNames = "email"
-        )
-    }
-)
+@Table(name = "users", uniqueConstraints = {
+        @UniqueConstraint(name = "uk_users_email", columnNames = "email")
+})
 public class User {
 
     @Id
@@ -87,8 +87,7 @@ public class User {
     }
 
     public void setStatus(String status) {
-        this.status =
-            status == null || status.trim().isEmpty()
+        this.status = status == null || status.trim().isEmpty()
                 ? "ACTIVE"
                 : status.trim().toUpperCase();
     }
@@ -98,7 +97,19 @@ public class User {
     }
 
     public void setEnabled(Boolean enabled) {
-        this.enabled =
-            enabled == null ? true : enabled;
+        this.enabled = enabled == null ? true : enabled;
+    }
+
+    @ManyToMany(fetch = FetchType.LAZY)
+    @JoinTable(name = "user_tournaments", joinColumns = @JoinColumn(name = "user_id"), inverseJoinColumns = @JoinColumn(name = "tournament_id"))
+    @JsonIgnore
+    private Set<Tournament> assignedTournaments = new HashSet<>();
+
+    public Set<Tournament> getAssignedTournaments() {
+        return assignedTournaments;
+    }
+
+    public void setAssignedTournaments(Set<Tournament> assignedTournaments) {
+        this.assignedTournaments = assignedTournaments;
     }
 }

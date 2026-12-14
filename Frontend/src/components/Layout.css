@@ -1,0 +1,73 @@
+
+/* =====================================================
+   APPLICATION SHELL
+===================================================== */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: "DM Sans", "Noto Sans Devanagari", sans-serif;
+}
+
+.app-shell {
+  min-height: 100vh;
+  background: #f5f7fc;
+}
+
+.main-area {
+  min-height: 100vh;
+  margin-left: 265px;
+  transition: margin-left 0.3s ease;
+}
+
+.page-content {
+  min-height: calc(100vh - 78px);
+  padding: 28px 30px;
+}
+
+/* LIGHT THEME */
+
+[data-theme="light"] .app-shell {
+  background: #f5f7fc;
+}
+
+[data-theme="light"] .page-content {
+  color: #24314a;
+}
+
+/* DARK THEME */
+
+[data-theme="dark"] .app-shell {
+  background: #0b1220;
+}
+
+[data-theme="dark"] .page-content {
+  color: #e5eaf5;
+}
+
+/* RESPONSIVE */
+
+@media (max-width: 900px) {
+  .main-area {
+    margin-left: 0;
+  }
+
+  .page-content {
+    padding: 22px 18px;
+  }
+}
+
+@media (max-width: 600px) {
+  .page-content {
+    padding: 17px 13px;
+  }
+}

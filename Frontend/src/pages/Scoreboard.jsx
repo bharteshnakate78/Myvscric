@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import MatchScorecard from "../pages/MatchScorecard";
+import { useNavigate, useLocation } from "react-router-dom";
+import { ROLES, normalizeRole } from "../constants/roles";
 import {
   ArrowLeft,
   ChevronDown,
@@ -7,7 +9,6 @@ import {
   Clock3,
   Flag,
   History,
-  LogOut,
   Play,
   RotateCcw,
   Save,
@@ -18,6 +19,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import "./Scoreboard.css";
 
 import {
   inningsAPI,
@@ -75,6 +77,48 @@ const emptyScore = {
   nonStriker: { ...emptyBatsman },
   bowler: { ...emptyBowler },
 };
+
+/* Super Over rules: 1 over (6 legal balls) and 2 wickets per innings. */
+const SUPER_OVER_MAX_BALLS = 6;
+const SUPER_OVER_MAX_WICKETS = 2;
+
+const isTiedResultText = (text) => /\btied\b/i.test(String(text || ""));
+
+/* Summary of the latest Super Over pair, built from the saved innings list. */
+const buildSuperOverSummary = (rows = []) => {
+  const superOverRows = rows
+    .filter((row) => Number(row?.inningsNumber || 0) >= 3)
+    .sort((a, b) => Number(a.inningsNumber) - Number(b.inningsNumber));
+  if (!superOverRows.length) return null;
+
+  const last = superOverRows[superOverRows.length - 1];
+  const lastNumber = Number(last.inningsNumber);
+  const pair =
+    lastNumber % 2 === 0 && superOverRows.length > 1
+      ? [superOverRows[superOverRows.length - 2], last]
+      : [last];
+
+  return {
+    round: Math.floor((lastNumber - 3) / 2) + 1,
+    innings: pair.map((row) => ({
+      team: row?.battingTeam?.teamName || row?.battingTeam?.name || "",
+      runs: Number(row?.runs ?? 0),
+      wickets: Number(row?.wickets ?? 0),
+    })),
+  };
+};
+
+const formatSuperOverSummary = (summary) =>
+  summary
+    ? summary.innings
+        .map(
+          (inn) =>
+            `${inn.team || "Team"} ${inn.runs}${
+              inn.wickets != null ? `/${inn.wickets}` : ""
+            }`,
+        )
+        .join(" vs ")
+    : "";
 
 const normalizeResponse = (response) => {
   return response?.data ?? response ?? {};
@@ -187,7 +231,7 @@ const buildMatchUpdatePayload = (match, overrides = {}) => ({
   team1Score: overrides.team1Score ?? match?.team1Score ?? null,
   team2Score: overrides.team2Score ?? match?.team2Score ?? null,
   result: overrides.result ?? match?.result ?? null,
-  toss: match?.toss || null,
+  toss: overrides.toss ?? match?.toss ?? null,
 });
 
 const normalizeMatch = (match) => ({
@@ -196,20 +240,51 @@ const normalizeMatch = (match) => ({
   name: getMatchName(match),
 });
 
+// Convert cricket notation to legal balls. Example: 2.3 = 15 balls,
+// never 2.3 decimal overs and never just 3 balls.
 const getBallCount = (overs) => {
-  if (typeof overs === "number") {
-    const whole = Math.floor(overs);
-    const decimal = Math.round((overs - whole) * 10);
+  if (overs === null || overs === undefined || overs === "") return 0;
 
-    return whole * 6 + decimal;
+  const value = String(overs).trim();
+  const match = value.match(/^(\d+)(?:\.(\d))?$/);
+
+  if (!match) return 0;
+
+  const completedOvers = Number(match[1]);
+  const ballsInOver = match[2] === undefined ? 0 : Number(match[2]);
+
+  if (!Number.isFinite(completedOvers) || ballsInOver < 0 || ballsInOver > 5) {
+    return 0;
   }
 
-  if (typeof overs === "string" && overs.includes(".")) {
-    const [over, ball] = overs.split(".");
-    return Number(over || 0) * 6 + Number(ball || 0);
+  return completedOvers * 6 + ballsInOver;
+};
+
+// When the API supplies `overs`, it is authoritative cricket notation.
+// This avoids a `balls: 3` current-over field incorrectly replacing 2.3.
+const getInningsTotalBalls = (innings) => {
+  if (!innings) return 0;
+
+  const oversValue = innings.overs ?? innings.over;
+  if (oversValue !== null && oversValue !== undefined && oversValue !== "") {
+    return getBallCount(oversValue);
   }
 
-  return 0;
+  const ballsValue = innings.balls ?? innings.totalBalls ?? innings.total_balls;
+  return Math.max(0, Number(ballsValue) || 0);
+};
+
+const getDeliveryInningsNumber = (delivery) => {
+  const value =
+    delivery?.inningsNumber ??
+    delivery?.innings_number ??
+    delivery?.innings?.inningsNumber ??
+    delivery?.innings?.innings_number ??
+    delivery?.innings?.number;
+
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
 };
 
 const formatOvers = (balls) => {
@@ -218,592 +293,151 @@ const formatOvers = (balls) => {
   return `${Math.floor(numericBalls / 6)}.${numericBalls % 6}`;
 };
 
+const normalizeDeliveryRecord = (record, index) => {
+  const batsmanRuns = Number(record?.batsmanRuns ?? 0);
+  const teamRuns = Number(record?.teamRuns ?? record?.runs ?? batsmanRuns);
+  const ballType = String(record?.ballType || record?.label || "");
+  const wicketValue = record?.wicket;
+  const legalValue = record?.legalBall;
+
+  const wicket =
+    wicketValue === true ||
+    wicketValue === 1 ||
+    String(wicketValue).toLowerCase() === "true";
+
+  const legalBall =
+    legalValue === undefined || legalValue === null
+      ? !/wide|no.?ball|\bwd\b|\bnb\b/i.test(ballType)
+      : legalValue === true ||
+        legalValue === 1 ||
+        String(legalValue).toLowerCase() === "true";
+
+  const striker =
+    record?.strikerName || record?.striker || record?.batterName || "";
+
+  const nonStriker = record?.nonStrikerName || record?.nonStriker || "";
+
+  const bowler = record?.bowlerName || record?.bowler || "";
+
+  return {
+    ...record,
+    id: record?.id ?? `restored-${index}`,
+    label: ballType || (wicket ? "W" : String(teamRuns)),
+    teamRuns,
+    batsmanRuns,
+    wicket,
+    legalBall,
+    wicketType: record?.wicketType || "",
+    description:
+      record?.description || `${striker || "Batter"} vs ${bowler || "Bowler"}`,
+    striker,
+    nonStriker,
+    bowler,
+    timestamp: record?.timestamp || "",
+  };
+};
+
+const getCurrentOverStartIndex = (deliveries = []) => {
+  let legalBalls = 0;
+  let currentOverStart = 0;
+
+  deliveries.forEach((delivery, index) => {
+    if (delivery?.legalBall) {
+      legalBalls += 1;
+      if (legalBalls % 6 === 0) currentOverStart = index + 1;
+    }
+  });
+
+  return currentOverStart;
+};
+
+const rebuildPlayerStatistics = (deliveries = []) => {
+  const batting = {};
+  const bowling = {};
+
+  deliveries.forEach((delivery) => {
+    const batter = String(delivery?.striker || "").trim();
+    const bowler = String(delivery?.bowler || "").trim();
+    const runs = Number(delivery?.batsmanRuns || 0);
+    const teamRuns = Number(delivery?.teamRuns || 0);
+
+    if (batter) {
+      batting[batter] ||= {
+        name: batter,
+        runs: 0,
+        balls: 0,
+        fours: 0,
+        sixes: 0,
+      };
+
+      batting[batter].runs += runs;
+      if (delivery?.legalBall) batting[batter].balls += 1;
+      if (runs === 4) batting[batter].fours += 1;
+      if (runs === 6) batting[batter].sixes += 1;
+    }
+
+    if (bowler) {
+      bowling[bowler] ||= {
+        name: bowler,
+        runs: 0,
+        wickets: 0,
+        balls: 0,
+      };
+
+      bowling[bowler].runs += teamRuns;
+      if (delivery?.legalBall) bowling[bowler].balls += 1;
+
+      const wicketType = String(delivery?.wicketType || "").toUpperCase();
+      if (
+        delivery?.wicket &&
+        ![
+          "RUN_OUT",
+          "RETIRED_HURT",
+          "OBSTRUCTING_FIELD",
+          "RETIRED_OUT",
+        ].includes(wicketType)
+      ) {
+        bowling[bowler].wickets += 1;
+      }
+    }
+  });
+
+  return { batting, bowling };
+};
+
 /* =========================================================
    COMPONENT
 ========================================================= */
 
 export default function Scoreboard() {
   const navigate = useNavigate();
-  /* =========================================================
-   FULL CRICKET SCORECARD
-========================================================= */
+  const location = useLocation();
 
-  const MatchScorecard = ({
-    history = [],
-    score,
-    selectedMatch,
-    strikerName,
-    nonStrikerName,
-  }) => {
-    const number = (value) => {
-      const n = Number(value);
-      return Number.isFinite(n) ? n : 0;
-    };
-
-    const formatSR = (runs, balls) => {
-      const r = number(runs);
-      const b = number(balls);
-
-      return b > 0 ? ((r / b) * 100).toFixed(2) : "0.00";
-    };
-
-    const formatEconomy = (runs, balls) => {
-      const r = number(runs);
-      const b = number(balls);
-
-      return b > 0 ? (r / (b / 6)).toFixed(2) : "0.00";
-    };
-
-    const formatBowlerOvers = (balls) => {
-      const b = number(balls);
-
-      return `${Math.floor(b / 6)}.${b % 6}`;
-    };
-
-    const getWicketType = (ball) =>
-      String(ball?.wicketType || ball?.dismissalType || "WICKET").toUpperCase();
-
-    const getDismissalText = (ball) => {
-      if (!ball?.wicket) return "not out";
-
-      const type = getWicketType(ball);
-      const bowler = ball?.bowler || "—";
-      const description = String(ball?.description || "").trim();
-
-      switch (type) {
-        case "BOWLED":
-          return `b ${bowler}`;
-
-        case "CAUGHT":
-          return description
-            ? `c ${description} b ${bowler}`
-            : `c — b ${bowler}`;
-
-        case "STUMPED":
-          return description
-            ? `st ${description} b ${bowler}`
-            : `st — b ${bowler}`;
-
-        case "LBW":
-          return `lbw b ${bowler}`;
-
-        case "HIT_WICKET":
-          return `hit wicket b ${bowler}`;
-
-        case "RUN_OUT":
-          return description ? `run out (${description})` : "run out";
-
-        default:
-          return description
-            ? `${type.toLowerCase()} (${description})`
-            : `b ${bowler}`;
-      }
-    };
-
-    /* =======================================================
-     BATTING
-  ======================================================= */
-
-    const battingRows = useMemo(() => {
-      const map = new Map();
-
-      history.forEach((ball) => {
-        const batter = String(ball?.striker || "").trim();
-
-        if (!batter) return;
-
-        if (!map.has(batter)) {
-          map.set(batter, {
-            name: batter,
-            runs: 0,
-            balls: 0,
-            fours: 0,
-            sixes: 0,
-            wicket: false,
-            dismissal: "not out",
-          });
-        }
-
-        const row = map.get(batter);
-
-        const batsmanRuns = number(ball?.batsmanRuns);
-
-        const legalBall = Boolean(ball?.legalBall);
-
-        row.runs += batsmanRuns;
-
-        if (legalBall) {
-          row.balls += 1;
-        }
-
-        if (batsmanRuns === 4) {
-          row.fours += 1;
-        }
-
-        if (batsmanRuns === 6) {
-          row.sixes += 1;
-        }
-
-        if (ball?.wicket) {
-          row.wicket = true;
-          row.dismissal = getDismissalText(ball);
-        }
-      });
-
-      [strikerName, nonStrikerName].forEach((name) => {
-        const batter = String(name || "").trim();
-
-        if (!batter) return;
-
-        if (!map.has(batter)) {
-          map.set(batter, {
-            name: batter,
-            runs: 0,
-            balls: 0,
-            fours: 0,
-            sixes: 0,
-            wicket: false,
-            dismissal: "not out",
-          });
-        }
-      });
-
-      return Array.from(map.values());
-    }, [history, strikerName, nonStrikerName]);
-
-    /* =======================================================
-     EXTRAS
-  ======================================================= */
-
-    const extras = useMemo(() => {
-      let total = 0;
-      let wides = 0;
-      let noBalls = 0;
-      let byes = 0;
-      let legByes = 0;
-
-      history.forEach((ball) => {
-        const teamRuns = number(ball?.teamRuns);
-        const batsmanRuns = number(ball?.batsmanRuns);
-
-        const extraRuns = Math.max(0, teamRuns - batsmanRuns);
-
-        const label = String(ball?.label || "").toUpperCase();
-
-        total += extraRuns;
-
-        if (label.startsWith("WD")) {
-          wides += extraRuns;
-        } else if (label.startsWith("NB")) {
-          noBalls += Math.max(1, extraRuns);
-        } else if (label.includes("BYE") || label.startsWith("B")) {
-          byes += extraRuns;
-        } else if (label.includes("LEG") || label.startsWith("LB")) {
-          legByes += extraRuns;
-        }
-      });
-
-      return {
-        total,
-        wides,
-        noBalls,
-        byes,
-        legByes,
-      };
-    }, [history]);
-
-    /* =======================================================
-     BOWLING
-  ======================================================= */
-
-    const bowlingRows = useMemo(() => {
-      const map = new Map();
-
-      history.forEach((ball) => {
-        const bowler = String(ball?.bowler || "").trim();
-
-        if (!bowler) return;
-
-        if (!map.has(bowler)) {
-          map.set(bowler, {
-            name: bowler,
-            balls: 0,
-            runs: 0,
-            wickets: 0,
-            noBalls: 0,
-            wides: 0,
-            maidens: 0,
-          });
-        }
-
-        const row = map.get(bowler);
-
-        const teamRuns = number(ball?.teamRuns);
-
-        row.runs += teamRuns;
-
-        if (ball?.legalBall) {
-          row.balls += 1;
-        }
-
-        const label = String(ball?.label || "").toUpperCase();
-
-        if (label.startsWith("WD")) {
-          row.wides += Math.max(1, teamRuns);
-        }
-
-        if (label.startsWith("NB")) {
-          row.noBalls += 1;
-        }
-
-        /*
-         * Run out is not credited as a bowler wicket.
-         */
-        if (ball?.wicket && getWicketType(ball) !== "RUN_OUT") {
-          row.wickets += 1;
-        }
-      });
-
-      /*
-       * Maiden calculation per completed six-ball over.
-       */
-      const overMap = new Map();
-
-      history.forEach((ball) => {
-        if (!ball?.legalBall) return;
-
-        const bowler = String(ball?.bowler || "").trim();
-
-        if (!bowler) return;
-
-        const legalBefore = history
-          .slice(0, history.indexOf(ball))
-          .filter(
-            (item) =>
-              item?.legalBall && String(item?.bowler || "").trim() === bowler,
-          ).length;
-
-        const overNumber = Math.floor(legalBefore / 6);
-
-        const key = `${bowler}-${overNumber}`;
-
-        if (!overMap.has(key)) {
-          overMap.set(key, {
-            bowler,
-            overNumber,
-            balls: 0,
-            runs: 0,
-          });
-        }
-
-        const over = overMap.get(key);
-
-        over.balls += 1;
-        over.runs += number(ball?.teamRuns);
-      });
-
-      const rows = Array.from(map.values());
-
-      rows.forEach((row) => {
-        row.maidens = Array.from(overMap.values()).filter(
-          (over) =>
-            over.bowler === row.name && over.balls === 6 && over.runs === 0,
-        ).length;
-      });
-
-      return rows.map((row) => ({
-        ...row,
-        overs: formatBowlerOvers(row.balls),
-        economy: formatEconomy(row.runs, row.balls),
-      }));
-    }, [history]);
-
-    /* =======================================================
-     FALL OF WICKETS
-  ======================================================= */
-
-    const fallOfWickets = useMemo(() => {
-      const result = [];
-
-      let totalRuns = 0;
-      let legalBalls = 0;
-      let wicketNumber = 0;
-
-      history.forEach((ball) => {
-        totalRuns += number(ball?.teamRuns);
-
-        if (ball?.legalBall) {
-          legalBalls += 1;
-        }
-
-        if (ball?.wicket) {
-          wicketNumber += 1;
-
-          result.push({
-            number: wicketNumber,
-            batsman: ball?.striker || "Unknown",
-            score: `${totalRuns}-${wicketNumber}`,
-            over: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-            bowler: ball?.bowler || "—",
-            dismissal: getDismissalText(ball),
-          });
-        }
-      });
-
-      return result;
-    }, [history]);
-
-    /* =======================================================
-     TEAM
-  ======================================================= */
-
-    const battingTeam =
-      score?.teamName || getTeamName(selectedMatch, 1) || "Batting Team";
-
-    return (
-      <section className="full-scorecard">
-        {/* HEADER */}
-
-        <div className="scorecard-title-row">
-          <div>
-            <span className="scorecard-eyebrow">MATCH SCORECARD</span>
-
-            <h3>{battingTeam}</h3>
-          </div>
-
-          <div className="scorecard-status">{score?.overs || "0.0"} OVERS</div>
-        </div>
-
-        {/* =================================================
-          BATTING
-      ================================================= */}
-
-        <div className="scorecard-table-section">
-          <div className="scorecard-table-heading">
-            <span>Batter</span>
-
-            <div className="scorecard-heading-stats">
-              <span>R</span>
-              <span>B</span>
-              <span>4s</span>
-              <span>6s</span>
-              <span>SR</span>
-            </div>
-          </div>
-
-          {battingRows.length === 0 ? (
-            <div className="scorecard-empty-row">No batting data yet</div>
-          ) : (
-            battingRows.map((batter) => {
-              const isCurrent =
-                batter.name === strikerName || batter.name === nonStrikerName;
-
-              return (
-                <div
-                  key={batter.name}
-                  className={`scorecard-batting-row ${
-                    batter.wicket ? "scorecard-dismissed" : ""
-                  }`}
-                >
-                  <div className="scorecard-batter-main">
-                    <div className="scorecard-batter-name">
-                      <strong>{batter.name}</strong>
-
-                      {isCurrent && !batter.wicket && (
-                        <span className="batting-now">●</span>
-                      )}
-                    </div>
-
-                    <div
-                      className={`scorecard-dismissal ${
-                        batter.wicket ? "dismissal-out" : ""
-                      }`}
-                    >
-                      {batter.dismissal}
-                    </div>
-                  </div>
-
-                  <div className="scorecard-batting-stats">
-                    <strong>{batter.runs}</strong>
-
-                    <span>{batter.balls}</span>
-
-                    <span>{batter.fours}</span>
-
-                    <span>{batter.sixes}</span>
-
-                    <span>{formatSR(batter.runs, batter.balls)}</span>
-                  </div>
-                </div>
-              );
-            })
-          )}
-
-          {/* EXTRAS */}
-
-          <div className="scorecard-summary-row">
-            <strong>Extras</strong>
-
-            <span>
-              {extras.total} ( b {extras.byes}, lb {extras.legByes}, w{" "}
-              {extras.wides}, nb {extras.noBalls})
-            </span>
-          </div>
-
-          {/* TOTAL */}
-
-          <div className="scorecard-total-row">
-            <strong>Total</strong>
-
-            <strong>
-              {number(score?.runs)}-{number(score?.wickets)} (
-              {score?.overs || "0.0"})
-            </strong>
-          </div>
-
-          {/* DID NOT BAT */}
-
-          <div className="scorecard-did-not-bat">
-            <strong>Did not Bat</strong>
-
-            <span>No unused batting players loaded</span>
-          </div>
-        </div>
-
-        {/* =================================================
-          LAST WICKET
-      ================================================= */}
-
-        {fallOfWickets.length > 0 && (
-          <div className="scorecard-latest-wicket">
-            <div className="latest-wicket-left">
-              <span>LAST WICKET</span>
-
-              <strong>{fallOfWickets[fallOfWickets.length - 1].batsman}</strong>
-
-              <small>{fallOfWickets[fallOfWickets.length - 1].dismissal}</small>
-            </div>
-
-            <div className="latest-wicket-arrow">→</div>
-
-            <div className="latest-wicket-right">
-              <span>BOWLER</span>
-
-              <strong>{fallOfWickets[fallOfWickets.length - 1].bowler}</strong>
-
-              <small>Wicket delivery</small>
-            </div>
-          </div>
-        )}
-
-        {/* =================================================
-          BOWLING
-      ================================================= */}
-
-        <div className="scorecard-table-section">
-          <div className="scorecard-section-title">Bowling</div>
-
-          <div className="scorecard-bowling-heading">
-            <span>Bowler</span>
-
-            <div>
-              <span>O</span>
-              <span>M</span>
-              <span>R</span>
-              <span>W</span>
-              <span>NB</span>
-              <span>WD</span>
-              <span>ECO</span>
-            </div>
-          </div>
-
-          {bowlingRows.length === 0 ? (
-            <div className="scorecard-empty-row">No bowling data yet</div>
-          ) : (
-            bowlingRows.map((bowler) => (
-              <div key={bowler.name} className="scorecard-bowling-row">
-                <strong>{bowler.name}</strong>
-
-                <div>
-                  <span>{bowler.overs}</span>
-
-                  <span>{bowler.maidens}</span>
-
-                  <span>{bowler.runs}</span>
-
-                  <span className={bowler.wickets > 0 ? "bowler-wickets" : ""}>
-                    {bowler.wickets}
-                  </span>
-
-                  <span>{bowler.noBalls}</span>
-
-                  <span>{bowler.wides}</span>
-
-                  <span>{bowler.economy}</span>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-
-        {/* =================================================
-          FALL OF WICKETS
-      ================================================= */}
-
-        <div className="scorecard-table-section">
-          <div className="scorecard-section-title">Fall of Wickets</div>
-
-          <div className="scorecard-fow-heading">
-            <span>Batsman</span>
-            <span>Score</span>
-            <span>Over</span>
-          </div>
-
-          {fallOfWickets.length === 0 ? (
-            <div className="scorecard-empty-row">No wickets yet</div>
-          ) : (
-            fallOfWickets.map((wicket) => (
-              <div
-                key={`${wicket.batsman}-${wicket.number}`}
-                className="scorecard-fow-row"
-              >
-                <div>
-                  <strong>{wicket.batsman}</strong>
-
-                  <small>{wicket.dismissal}</small>
-                </div>
-
-                <strong>{wicket.score}</strong>
-
-                <span>{wicket.over}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </section>
-    );
-  };
-
-  /* -------------------------------------------------------
-     MATCH STATE
-  ------------------------------------------------------- */
-
+  const requestedMatchId =
+    location.state?.matchId != null ? String(location.state.matchId) : "";
   const [matches, setMatches] = useState([]);
   const [tournaments, setTournaments] = useState([]);
-  const [selectedTournamentId, setSelectedTournamentId] = useState("");
+  const [selectedTournamentId, setSelectedTournamentId] = useState(() => {
+    try {
+      return localStorage.getItem("myvscric:lastTournamentId") || "";
+    } catch {
+      return "";
+    }
+  });
   const [selectedMatch, setSelectedMatch] = useState(null);
   const [matchId, setMatchId] = useState("");
   const [currentInningsId, setCurrentInningsId] = useState(null);
+  const [activeBattingTeamId, setActiveBattingTeamId] = useState(null);
+  // Complete match history is kept separately from the active innings history.
+  const [allInnings, setAllInnings] = useState([]);
+  const [allDeliveryHistory, setAllDeliveryHistory] = useState([]);
+  const [selectedScorecardInnings, setSelectedScorecardInnings] = useState(1);
 
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [error, setError] = useState("");
   const [lastAction, setLastAction] = useState("");
-
-  /* -------------------------------------------------------
-     SCORE STATE
-  ------------------------------------------------------- */
 
   const [score, setScore] = useState(emptyScore);
 
@@ -819,10 +453,6 @@ export default function Scoreboard() {
 
   const [selectedRuns, setSelectedRuns] = useState(0);
 
-  /* -------------------------------------------------------
-     MATCH STATUS
-  ------------------------------------------------------- */
-
   const [inningsCompleted, setInningsCompleted] = useState(false);
   const [matchCompleted, setMatchCompleted] = useState(false);
   const [bowlerChangeRequired, setBowlerChangeRequired] = useState(false);
@@ -833,43 +463,25 @@ export default function Scoreboard() {
   const [superOverInningsNumber, setSuperOverInningsNumber] = useState(0);
   const [superOverFirstRuns, setSuperOverFirstRuns] = useState(null);
 
-  const [showCompletedMatchList, setShowCompletedMatchList] = useState(false);
-
-  /* -------------------------------------------------------
-     MANUAL EXCEPTION STATE
-  ------------------------------------------------------- */
-
   const [showExceptionPanel, setShowExceptionPanel] = useState(false);
-
   const [exceptionType, setExceptionType] = useState("NO_BALL");
-
   const [exceptionRuns, setExceptionRuns] = useState(0);
-
   const [exceptionWicket, setExceptionWicket] = useState(false);
-
   const [exceptionWicketType, setExceptionWicketType] = useState("RUN_OUT");
-
+  const [exceptionDismissedBatter, setExceptionDismissedBatter] =
+    useState("STRIKER");
   const [exceptionDescription, setExceptionDescription] = useState("");
-
-  /* -------------------------------------------------------
-     PERMISSION
-  ------------------------------------------------------- */
+  const [exceptionFielderName, setExceptionFielderName] = useState("");
+  // Toss Configuration State
+  const [showTossModal, setShowTossModal] = useState(false);
+  const [tossWinner, setTossWinner] = useState("");
+  const [tossDecision, setTossDecision] = useState("BAT");
 
   const canUpdate = useMemo(() => canManageScores(), []);
-
-  /* =======================================================
-     LOAD MATCHES
-  ======================================================= */
-
   const loadMatches = async () => {
     try {
       setLoading(true);
       setError("");
-
-      if (!selectedTournamentId) {
-        setMatches([]);
-        return;
-      }
 
       const response = await matchAPI.getAll();
       const data = normalizeResponse(response);
@@ -880,12 +492,64 @@ export default function Scoreboard() {
           : data?.data || data?.content || data?.matches || []
       ).map(normalizeMatch);
 
+      // Dashboard madhun आलेला match ID सर्वात आधी वापरा.
+      const requestedMatch = requestedMatchId
+        ? allMatches.find(
+            (item) => String(getMatchId(item)) === String(requestedMatchId),
+          )
+        : null;
+
+      if (requestedMatch) {
+        const requestedTournamentId = getTournamentId(requestedMatch);
+
+        if (requestedTournamentId) {
+          setSelectedTournamentId(String(requestedTournamentId));
+
+          try {
+            localStorage.setItem(
+              "myvscric:lastTournamentId",
+              String(requestedTournamentId),
+            );
+          } catch (error) {
+            console.warn("Unable to save tournament:", error);
+          }
+        }
+
+        setMatches(
+          allMatches.filter(
+            (match) =>
+              String(getTournamentId(match)) === String(requestedTournamentId),
+          ),
+        );
+
+        // जुना savedMatchId वापरू नका.
+        await initializeMatch(requestedMatch);
+        return;
+      }
+
+      // Dashboard match ID नसेल तर normal tournament filtering.
+      if (!selectedTournamentId) {
+        setMatches([]);
+        return;
+      }
+
       const list = allMatches.filter(
         (match) =>
           String(getTournamentId(match)) === String(selectedTournamentId),
       );
 
       setMatches(list);
+
+      // फक्त dashboard वरून match आलेला नसल्यास saved match वापरा.
+      const savedMatchId = localStorage.getItem("myvscric:lastMatchId");
+
+      const savedMatch = savedMatchId
+        ? list.find((item) => String(getMatchId(item)) === String(savedMatchId))
+        : null;
+
+      if (savedMatch) {
+        await initializeMatch(savedMatch);
+      }
     } catch (err) {
       console.error("LOAD MATCHES ERROR:", err);
 
@@ -898,7 +562,6 @@ export default function Scoreboard() {
       setLoading(false);
     }
   };
-
   const loadTournaments = async () => {
     const response = await tournamentAPI.getAll();
     const data = normalizeResponse(response);
@@ -926,22 +589,29 @@ export default function Scoreboard() {
       );
     });
   }, []);
-
   useEffect(() => {
     setSelectedMatch(null);
     setMatchId("");
     resetScoreboardUI();
 
-    if (selectedTournamentId) {
+    if (requestedMatchId || selectedTournamentId) {
       loadMatches();
     } else {
       setMatches([]);
     }
-  }, [selectedTournamentId]);
+  }, [selectedTournamentId, requestedMatchId]);
+  // useEffect(() => {
+  //   setSelectedMatch(null);
+  //   setMatchId("");
+  //   resetScoreboardUI();
 
-  /* =======================================================
-     LOAD REGISTERED PLAYERS FOR THIS MATCH
-  ======================================================= */
+  //   if (selectedTournamentId) {
+  //     loadMatches();
+  //   } else {
+  //     setMatches([]);
+  //   }
+  // }, [selectedTournamentId]);
+
   useEffect(() => {
     let cancelled = false;
     const loadPlayers = async () => {
@@ -994,8 +664,21 @@ export default function Scoreboard() {
   const team2IdForPlayers = getTeamId(selectedMatch, 2);
   const team1NameForPlayers = getTeamName(selectedMatch, 1);
   const team2NameForPlayers = getTeamName(selectedMatch, 2);
+  const activeBattingSideById =
+    activeBattingTeamId != null &&
+    String(activeBattingTeamId) === String(team2IdForPlayers)
+      ? 2
+      : activeBattingTeamId != null &&
+          String(activeBattingTeamId) === String(team1IdForPlayers)
+        ? 1
+        : null;
   const activeBattingSide =
-    String(score?.teamName || "") === String(team2NameForPlayers) ? 2 : 1;
+    activeBattingSideById ??
+    (String(score?.teamName || "")
+      .trim()
+      .toLowerCase() === String(team2NameForPlayers).trim().toLowerCase()
+      ? 2
+      : 1);
   const activeBowlingSide = 3 - activeBattingSide;
   const battingTeamIdForPlayers =
     activeBattingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
@@ -1005,6 +688,7 @@ export default function Scoreboard() {
     activeBattingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
   const bowlingTeamNameForPlayers =
     activeBowlingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
+
   const playersForTeam = (teamId, teamName) =>
     registeredPlayers
       .map(normalizePlayerOption)
@@ -1027,6 +711,7 @@ export default function Scoreboard() {
           ) === index,
       )
       .sort((a, b) => a.name.localeCompare(b.name));
+
   const battingTeamPlayers = playersForTeam(
     battingTeamIdForPlayers,
     battingTeamNameForPlayers,
@@ -1036,168 +721,572 @@ export default function Scoreboard() {
     bowlingTeamNameForPlayers,
   );
 
-  /* =======================================================
-     RESET UI
-  ======================================================= */
+  useEffect(() => {
+    if (!matchId || !history.length) return;
+    try {
+      localStorage.setItem(
+        `myvscric:history:${matchId}`,
+        JSON.stringify(history),
+      );
+    } catch (cacheError) {
+      console.warn("Unable to cache scoreboard history:", cacheError);
+    }
+  }, [matchId, history]);
 
   const resetScoreboardUI = () => {
     setScore(emptyScore);
-
+    setCurrentInningsId(null);
+    setActiveBattingTeamId(null);
     setStrikerName("");
     setNonStrikerName("");
     setBowlerName("");
     setNextBowlerName("");
-
     setCurrentOverBalls([]);
     setHistory([]);
-
+    setAllInnings([]);
+    setAllDeliveryHistory([]);
     setSelectedRuns(0);
-
     setInningsCompleted(false);
     setMatchCompleted(false);
     setBowlerChangeRequired(false);
-
     setMatchResult(null);
     setFirstInningsRuns(null);
-
+    setSuperOverActive(false);
+    setSuperOverInningsNumber(0);
+    setSuperOverFirstRuns(null);
     setLastAction("");
-
     setShowExceptionPanel(false);
-
     setExceptionType("NO_BALL");
     setExceptionRuns(0);
     setExceptionWicket(false);
     setExceptionWicketType("RUN_OUT");
+    setExceptionDismissedBatter("STRIKER");
     setExceptionDescription("");
+    setTossWinner("");
+    setTossDecision("BAT");
   };
 
-  /* =======================================================
-     INITIALIZE MATCH
-  ======================================================= */
+  const persistActivePlayers = async (id, striker, nonStriker, bowler) => {
+    if (!id) return;
 
-  const initializeMatch = async (match) => {
+    const activePlayers = {
+      striker: String(striker ?? ""),
+      nonStriker: String(nonStriker ?? ""),
+      bowler: String(bowler ?? ""),
+      savedAt: new Date().toISOString(),
+    };
+    try {
+      localStorage.setItem(
+        `myvscric:activePlayers:${id}`,
+        JSON.stringify(activePlayers),
+      );
+    } catch (storageError) {
+      console.warn("Unable to cache active players:", storageError);
+    }
+
+    try {
+      await scoreAPI.updateActivePlayers(id, {
+        striker: striker ?? "",
+        nonStriker: nonStriker ?? "",
+        bowler: bowler ?? "",
+      });
+    } catch (persistError) {
+      console.warn(
+        "Unable to persist active scoreboard players:",
+        persistError,
+      );
+    }
+  };
+
+  const initializeMatch = async (match, fallbackBattingTeamId = null) => {
     const id = getMatchId(match);
 
     if (!id) return;
 
     try {
+      try {
+        localStorage.setItem("myvscric:lastMatchId", String(id));
+        const tournamentId = getTournamentId(match) || selectedTournamentId;
+        if (tournamentId) {
+          localStorage.setItem(
+            "myvscric:lastTournamentId",
+            String(tournamentId),
+          );
+        }
+      } catch (storageError) {
+        console.warn("Unable to persist selected match:", storageError);
+      }
+
       setLoading(true);
       setError("");
 
       setSelectedMatch(match);
-      setMatchId(id);
+      setMatchId(String(id));
+      setAllInnings([]);
+      setAllDeliveryHistory([]);
 
       resetScoreboardUI();
+      if (fallbackBattingTeamId != null) {
+        setActiveBattingTeamId(Number(fallbackBattingTeamId));
+      }
 
       const status = getMatchStatus(match);
-      const shouldLoadScoreData = [
-        "LIVE",
-        "COMPLETED",
-        "INNINGS_COMPLETED",
-      ].includes(status);
+      let loadedInningsRows = [];
 
-      /* CURRENT SCORE / INNINGS
-       *
-       * Scheduled matches normally do not have score data yet.
-       * Do not call the backend endpoints in that state because
-       * they correctly return 404 when no score/innings exists.
-       */
-      if (shouldLoadScoreData) {
+      let cachedActivePlayers = {
+        striker: "",
+        nonStriker: "",
+        bowler: "",
+      };
+      let databaseActivePlayers = {
+        striker: "",
+        nonStriker: "",
+        bowler: "",
+      };
+
+      {
         try {
-          const scoreResponse = await scoreAPI.getCurrent(id);
-
-          const scoreData = normalizeResponse(scoreResponse);
-
-          if (scoreData && Object.keys(scoreData).length > 0) {
-            const balls = getBallCount(scoreData?.overs);
-
-            setScore({
-              ...emptyScore,
-              ...scoreData,
-              balls,
-              overs: scoreData?.overs || formatOvers(balls),
-              striker: {
-                ...emptyBatsman,
-                ...(scoreData?.striker || {}),
-              },
-              nonStriker: {
-                ...emptyBatsman,
-                ...(scoreData?.nonStriker || {}),
-              },
-              bowler: {
-                ...emptyBowler,
-                ...(scoreData?.bowler || {}),
-              },
-            });
-
-            setStrikerName(scoreData?.striker?.name || "");
-            setNonStrikerName(scoreData?.nonStriker?.name || "");
-            setBowlerName(scoreData?.bowler?.name || "");
+          const cachedPlayers = JSON.parse(
+            localStorage.getItem(`myvscric:activePlayers:${id}`) || "null",
+          );
+          if (cachedPlayers) {
+            cachedActivePlayers = {
+              striker: cachedPlayers.striker || "",
+              nonStriker: cachedPlayers.nonStriker || "",
+              bowler: cachedPlayers.bowler || "",
+            };
           }
-        } catch (err) {
-          console.log("No current score yet.");
+        } catch (cacheError) {
+          console.warn("Unable to restore cached active players:", cacheError);
         }
 
-        try {
-          const inningsResponse = await inningsAPI.getCurrent(id);
+        setStrikerName(cachedActivePlayers.striker);
+        setNonStrikerName(cachedActivePlayers.nonStriker);
+        setBowlerName(cachedActivePlayers.bowler);
 
-          const inningsPayload = normalizeResponse(inningsResponse);
-          const inningsData = Array.isArray(inningsPayload)
-            ? inningsPayload[inningsPayload.length - 1]
-            : inningsPayload?.data || inningsPayload;
+        if (status === "LIVE" || status === "COMPLETED") {
+          try {
+            const scoreResponse = await scoreAPI.getCurrent(id);
+            const scoreData = normalizeResponse(scoreResponse);
 
-          if (inningsData) {
-            setCurrentInningsId(inningsData?.id || null);
-            const inningsRuns = Number(
-              inningsData?.runs ||
-                inningsData?.totalRuns ||
-                inningsData?.score ||
-                0,
-            );
+            if (scoreData && Object.keys(scoreData).length > 0) {
+              const scoreOversValue = scoreData?.overs ?? scoreData?.over;
+              const balls =
+                scoreOversValue !== undefined &&
+                scoreOversValue !== null &&
+                scoreOversValue !== ""
+                  ? getBallCount(scoreOversValue)
+                  : Math.max(
+                      0,
+                      Number(
+                        scoreData?.balls ??
+                          scoreData?.totalBalls ??
+                          scoreData?.total_balls ??
+                          0,
+                      ) || 0,
+                    );
 
-            const inningsWickets = Number(
-              inningsData?.wickets || inningsData?.totalWickets || 0,
-            );
+              setScore({
+                ...emptyScore,
+                ...scoreData,
+                balls,
+                overs: formatOvers(balls),
+                striker: {
+                  ...emptyBatsman,
+                  ...(typeof scoreData?.striker === "object"
+                    ? scoreData.striker
+                    : {}),
+                  name:
+                    typeof scoreData?.striker === "string"
+                      ? scoreData.striker
+                      : scoreData?.striker?.name ||
+                        scoreData?.strikerName ||
+                        "",
+                },
+                nonStriker: {
+                  ...emptyBatsman,
+                  ...(typeof scoreData?.nonStriker === "object"
+                    ? scoreData.nonStriker
+                    : {}),
+                  name:
+                    typeof scoreData?.nonStriker === "string"
+                      ? scoreData.nonStriker
+                      : scoreData?.nonStriker?.name ||
+                        scoreData?.nonStrikerName ||
+                        "",
+                },
+                bowler: {
+                  ...emptyBowler,
+                  ...(typeof scoreData?.bowler === "object"
+                    ? scoreData.bowler
+                    : {}),
+                  name:
+                    typeof scoreData?.bowler === "string"
+                      ? scoreData.bowler
+                      : scoreData?.bowler?.name || scoreData?.bowlerName || "",
+                },
+              });
 
-            const inningsOvers =
-              inningsData?.overs ||
-              formatOvers(getBallCount(inningsData?.overs));
+              databaseActivePlayers = {
+                striker:
+                  (typeof scoreData?.striker === "string"
+                    ? scoreData.striker
+                    : scoreData?.striker?.name) ||
+                  scoreData?.strikerName ||
+                  "",
+                nonStriker:
+                  (typeof scoreData?.nonStriker === "string"
+                    ? scoreData.nonStriker
+                    : scoreData?.nonStriker?.name) ||
+                  scoreData?.nonStrikerName ||
+                  "",
+                bowler:
+                  (typeof scoreData?.bowler === "string"
+                    ? scoreData.bowler
+                    : scoreData?.bowler?.name) ||
+                  scoreData?.bowlerName ||
+                  "",
+              };
 
-            const inningsBalls = getBallCount(inningsOvers);
+              const restoredActivePlayers = {
+                striker:
+                  databaseActivePlayers.striker || cachedActivePlayers.striker,
+                nonStriker:
+                  databaseActivePlayers.nonStriker ||
+                  cachedActivePlayers.nonStriker,
+                bowler:
+                  databaseActivePlayers.bowler || cachedActivePlayers.bowler,
+              };
 
-            setScore((prev) => ({
-              ...prev,
-              runs: inningsRuns || prev.runs,
-              wickets: inningsWickets || prev.wickets,
-              balls: inningsBalls || prev.balls,
-              overs: inningsOvers || prev.overs,
-              teamName:
-                inningsData?.battingTeam?.name ||
-                inningsData?.teamName ||
-                prev.teamName,
-              target:
-                inningsData?.target || inningsData?.targetRuns || prev.target,
-            }));
+              setStrikerName(restoredActivePlayers.striker);
+              setNonStrikerName(restoredActivePlayers.nonStriker);
+              setBowlerName(restoredActivePlayers.bowler);
+              setScore((previous) => ({
+                ...previous,
+                striker: {
+                  ...previous.striker,
+                  name: restoredActivePlayers.striker,
+                },
+                nonStriker: {
+                  ...previous.nonStriker,
+                  name: restoredActivePlayers.nonStriker,
+                },
+                bowler: {
+                  ...previous.bowler,
+                  name: restoredActivePlayers.bowler,
+                },
+              }));
+
+              try {
+                localStorage.setItem(
+                  `myvscric:activePlayers:${id}`,
+                  JSON.stringify(restoredActivePlayers),
+                );
+              } catch (storageError) {
+                console.warn(
+                  "Unable to cache restored active players:",
+                  storageError,
+                );
+              }
+            }
+          } catch (err) {
+            console.log("No current score yet.");
           }
-        } catch (err) {
-          console.log("No innings data yet.");
+
+          try {
+            const inningsResponse = await inningsAPI.getCurrent(id);
+            const inningsPayload = normalizeResponse(inningsResponse);
+            const inningsData = Array.isArray(inningsPayload)
+              ? inningsPayload[inningsPayload.length - 1]
+              : inningsPayload?.data || inningsPayload;
+
+            if (inningsData) {
+              setCurrentInningsId(inningsData?.id || null);
+              const inningsBattingTeamId =
+                inningsData?.battingTeam?.id ??
+                inningsData?.battingTeamId ??
+                inningsData?.batting_team_id ??
+                fallbackBattingTeamId;
+              if (inningsBattingTeamId != null) {
+                setActiveBattingTeamId(Number(inningsBattingTeamId));
+              }
+              const totalInningsBalls = getInningsTotalBalls(inningsData);
+
+              setScore((prev) => {
+                const hasInningsPosition =
+                  inningsData?.overs !== undefined &&
+                  inningsData?.overs !== null;
+                const restoredBalls = hasInningsPosition
+                  ? totalInningsBalls
+                  : prev.balls;
+
+                return {
+                  ...prev,
+                  runs:
+                    inningsData?.runs ??
+                    inningsData?.totalRuns ??
+                    inningsData?.score ??
+                    prev.runs,
+                  wickets:
+                    inningsData?.wickets ??
+                    inningsData?.totalWickets ??
+                    prev.wickets,
+                  balls: restoredBalls,
+                  overs: hasInningsPosition
+                    ? formatOvers(restoredBalls)
+                    : prev.overs || formatOvers(restoredBalls),
+                  teamName:
+                    inningsData?.battingTeam?.teamName ||
+                    inningsData?.battingTeam?.name ||
+                    inningsData?.teamName ||
+                    (Number(inningsBattingTeamId) ===
+                    Number(getTeamId(match, 1))
+                      ? getTeamName(match, 1)
+                      : Number(inningsBattingTeamId) ===
+                          Number(getTeamId(match, 2))
+                        ? getTeamName(match, 2)
+                        : "") ||
+                    prev.teamName,
+                  target:
+                    inningsData?.target ??
+                    inningsData?.targetRuns ??
+                    prev.target,
+                };
+              });
+            }
+          } catch (err) {
+            console.log("No innings data yet.");
+          }
+        }
+      }
+
+      // Load every innings for the full match scorecard. Keep this separate
+      // from the active-innings state used by the live scoring controls.
+      try {
+        const allInningsResponse = await inningsAPI.getByMatch(id);
+        const inningsPayload = normalizeResponse(allInningsResponse);
+        const inningsRows = Array.isArray(inningsPayload)
+          ? inningsPayload
+          : Array.isArray(inningsPayload?.data)
+            ? inningsPayload.data
+            : Array.isArray(inningsPayload?.content)
+              ? inningsPayload.content
+              : Array.isArray(inningsPayload?.innings)
+                ? inningsPayload.innings
+                : [];
+        const sortedInningsRows = [...inningsRows].sort(
+          (a, b) =>
+            Number(a?.inningsNumber || 1) - Number(b?.inningsNumber || 1),
+        );
+        loadedInningsRows = sortedInningsRows;
+        setAllInnings(sortedInningsRows);
+
+        // Restore Super Over state after a page reload.
+        const latestInningsNo = sortedInningsRows.reduce(
+          (max, row) => Math.max(max, Number(row?.inningsNumber || 1)),
+          0,
+        );
+        if (latestInningsNo >= 3) {
+          const previousInnings = sortedInningsRows.find(
+            (row) => Number(row?.inningsNumber) === latestInningsNo - 1,
+          );
+          setSuperOverActive(true);
+          setSuperOverInningsNumber(latestInningsNo);
+          setSuperOverFirstRuns(
+            latestInningsNo % 2 === 0 && previousInnings
+              ? Number(previousInnings.runs ?? 0)
+              : null,
+          );
+        }
+      } catch (inningsListError) {
+        console.error("LOAD ALL INNINGS ERROR:", inningsListError);
+        setAllInnings([]);
+      }
+
+      try {
+        const historyResponse = await scoreAPI.getBallHistory(id);
+        const historyPayload = normalizeResponse(historyResponse);
+        const records = Array.isArray(historyPayload)
+          ? historyPayload
+          : Array.isArray(historyPayload?.data)
+            ? historyPayload.data
+            : Array.isArray(historyPayload?.content)
+              ? historyPayload.content
+              : [];
+
+        const normalizedAllRecords = records.map(normalizeDeliveryRecord);
+        setAllDeliveryHistory(normalizedAllRecords);
+
+        let restoredHistory = [];
+
+        if (records.length) {
+          const inningsNumbers = records
+            .map(getDeliveryInningsNumber)
+            .filter((number) => number !== null);
+          const latestInningsNumber = inningsNumbers.length
+            ? Math.max(...inningsNumbers)
+            : null;
+          const inningsRecords =
+            latestInningsNumber === null
+              ? []
+              : records.filter(
+                  (record) =>
+                    getDeliveryInningsNumber(record) === latestInningsNumber,
+                );
+          restoredHistory = inningsRecords.map(normalizeDeliveryRecord);
+        } else {
+          try {
+            const cached = JSON.parse(
+              localStorage.getItem(`myvscric:history:${id}`) || "[]",
+            );
+            if (Array.isArray(cached) && cached.length) {
+              restoredHistory = cached.map(normalizeDeliveryRecord);
+              setAllDeliveryHistory(restoredHistory);
+            }
+          } catch (cacheError) {
+            console.warn("Unable to restore cached ball history:", cacheError);
+          }
+        }
+
+        if (restoredHistory.length) {
+          setHistory(restoredHistory);
+
+          // Delivery history is the source of truth for legal balls. The
+          // current-score/innings endpoints can contain a stale overs value
+          // (for example 2.0) even when the recorded deliveries total 2.3.
+          const historyLegalBalls = restoredHistory.reduce(
+            (total, delivery) => total + (delivery?.legalBall ? 1 : 0),
+            0,
+          );
+          setScore((previous) => ({
+            ...previous,
+            balls: historyLegalBalls,
+            overs: formatOvers(historyLegalBalls),
+          }));
+
+          const currentOverStart = getCurrentOverStartIndex(restoredHistory);
+          setCurrentOverBalls(restoredHistory.slice(currentOverStart));
+
+          const { batting, bowling } = rebuildPlayerStatistics(restoredHistory);
+          const lastDelivery = restoredHistory[restoredHistory.length - 1];
+          const activePlayers = {
+            striker:
+              databaseActivePlayers.striker ||
+              cachedActivePlayers.striker ||
+              lastDelivery?.striker ||
+              "",
+            nonStriker:
+              databaseActivePlayers.nonStriker ||
+              cachedActivePlayers.nonStriker ||
+              lastDelivery?.nonStriker ||
+              "",
+            bowler:
+              databaseActivePlayers.bowler ||
+              cachedActivePlayers.bowler ||
+              lastDelivery?.bowler ||
+              "",
+          };
+
+          setStrikerName(activePlayers.striker);
+          setNonStrikerName(activePlayers.nonStriker);
+          setBowlerName(activePlayers.bowler);
+
+          setScore((previous) => ({
+            ...previous,
+            striker: {
+              ...emptyBatsman,
+              ...(batting[activePlayers.striker] || {}),
+              name: activePlayers.striker,
+            },
+            nonStriker: {
+              ...emptyBatsman,
+              ...(batting[activePlayers.nonStriker] || {}),
+              name: activePlayers.nonStriker,
+            },
+            bowler: {
+              ...emptyBowler,
+              ...(bowling[activePlayers.bowler] || {}),
+              name: activePlayers.bowler,
+            },
+          }));
+        } else {
+          setHistory([]);
+          setCurrentOverBalls([]);
+        }
+
+        const currentActivePlayers = {
+          striker:
+            databaseActivePlayers.striker || cachedActivePlayers.striker || "",
+          nonStriker:
+            databaseActivePlayers.nonStriker ||
+            cachedActivePlayers.nonStriker ||
+            "",
+          bowler:
+            databaseActivePlayers.bowler || cachedActivePlayers.bowler || "",
+        };
+        if (
+          currentActivePlayers.striker ||
+          currentActivePlayers.nonStriker ||
+          currentActivePlayers.bowler
+        ) {
+          try {
+            localStorage.setItem(
+              `myvscric:activePlayers:${id}`,
+              JSON.stringify(currentActivePlayers),
+            );
+          } catch (storageError) {
+            console.warn(
+              "Unable to cache restored active players:",
+              storageError,
+            );
+          }
+        }
+      } catch (historyError) {
+        console.warn("Unable to restore saved delivery history:", historyError);
+        try {
+          const cached = JSON.parse(
+            localStorage.getItem(`myvscric:history:${id}`) || "[]",
+          );
+          if (Array.isArray(cached) && cached.length) {
+            const restored = cached.map(normalizeDeliveryRecord);
+            setHistory(restored);
+            setCurrentOverBalls(
+              restored.slice(getCurrentOverStartIndex(restored)),
+            );
+          }
+        } catch (cacheError) {
+          console.warn(
+            "Unable to restore browser delivery backup:",
+            cacheError,
+          );
         }
       }
 
       const completed = status === "COMPLETED";
+      const latestLoadedInnings =
+        loadedInningsRows[loadedInningsRows.length - 1];
+      const superOverInningsDone =
+        Number(latestLoadedInnings?.inningsNumber || 0) >= 3 &&
+        String(latestLoadedInnings?.status || "").toUpperCase() === "COMPLETED";
 
       setMatchCompleted(completed);
-
-      setInningsCompleted(status === "INNINGS_COMPLETED" || completed);
+      setInningsCompleted(
+        status === "INNINGS_COMPLETED" || completed || superOverInningsDone,
+      );
 
       if (completed) {
+        // A tied result must stay "TIED" after a reload so the Super Over
+        // option is still offered (and offered again if the Super Over ties).
+        const tied = isTiedResultText(match?.result);
+        const superOverSummary = buildSuperOverSummary(loadedInningsRows);
         setMatchResult({
-          winner: getWinnerFromMatch(match),
+          winner: tied ? null : getWinnerFromMatch(match),
           result: match?.result || "Match completed",
           firstInningsScore: match?.team1Score ?? match?.team1Runs ?? null,
           secondInningsScore: match?.team2Score ?? match?.team2Runs ?? null,
           winnerTeam: null,
-          resultType: "COMPLETED",
+          resultType: tied ? "TIED" : "COMPLETED",
+          superOverSummary,
         });
 
         if (match?.team1Score !== undefined && match?.team1Score !== null) {
@@ -1206,7 +1295,6 @@ export default function Scoreboard() {
       }
     } catch (err) {
       console.error("INITIALIZE MATCH ERROR:", err);
-
       setError(
         err?.response?.data?.message || err?.message || "Unable to open match.",
       );
@@ -1215,14 +1303,13 @@ export default function Scoreboard() {
     }
   };
 
-  /* =======================================================
-     SELECT MATCH
-  ======================================================= */
-
   const handleMatchSelect = async (event) => {
     const id = event.target.value;
 
     if (!id) {
+      try {
+        localStorage.removeItem("myvscric:lastMatchId");
+      } catch {}
       setSelectedMatch(null);
       setMatchId("");
       resetScoreboardUI();
@@ -1234,15 +1321,22 @@ export default function Scoreboard() {
     );
 
     if (match) {
+      try {
+        localStorage.setItem("myvscric:lastMatchId", String(id));
+        if (selectedTournamentId) {
+          localStorage.setItem(
+            "myvscric:lastTournamentId",
+            String(selectedTournamentId),
+          );
+        }
+      } catch (storageError) {
+        console.warn("Unable to save selected match:", storageError);
+      }
       await initializeMatch(match);
     }
   };
 
-  /* =======================================================
-     START MATCH
-  ======================================================= */
-
-  const handleStartMatch = async () => {
+  const handleStartMatch = () => {
     if (!canUpdate) {
       setError("You do not have permission to start this match.");
       return;
@@ -1253,42 +1347,123 @@ export default function Scoreboard() {
       return;
     }
 
+    setTossWinner("");
+    setTossDecision("BAT");
+    setShowTossModal(true);
+  };
+
+  const confirmStartWithToss = async () => {
+    if (!tossWinner || !tossDecision) {
+      setError("Please select who won the toss and their decision.");
+      return;
+    }
+
     try {
       setSaving(true);
       setError("");
+      setShowTossModal(false);
 
-      await matchAPI.start(matchId);
+      const team1Name = getTeamName(selectedMatch, 1);
+      const team2Name = getTeamName(selectedMatch, 2);
+      const team1Id = getTeamId(selectedMatch, 1);
+      const team2Id = getTeamId(selectedMatch, 2);
+      const tossWinnerTeamId = Number(tossWinner);
 
-      setLastAction("Match started successfully.");
-
-      await loadMatches();
-
-      const refreshedMatch =
-        matches.find((item) => String(getMatchId(item)) === String(matchId)) ||
-        selectedMatch;
-
-      if (refreshedMatch) {
-        await initializeMatch({
-          ...refreshedMatch,
-          status: "LIVE",
-        });
+      if (![Number(team1Id), Number(team2Id)].includes(tossWinnerTeamId)) {
+        throw new Error(
+          "Please select the toss winner from the two match teams.",
+        );
       }
-    } catch (err) {
-      console.error("START MATCH ERROR:", err);
 
+      const didTeam1BatFirst =
+        tossWinnerTeamId === Number(team1Id)
+          ? tossDecision === "BAT"
+          : tossDecision === "BOWL";
+
+      const tossWinnerName =
+        tossWinnerTeamId === Number(team1Id) ? team1Name : team2Name;
+      const tossInfo =
+        `${tossWinnerName} won the toss and elected to ` +
+        `${tossDecision.toLowerCase()} first`;
+
+      const battingTeamId = didTeam1BatFirst ? team1Id : team2Id;
+      const bowlingTeamId = didTeam1BatFirst ? team2Id : team1Id;
+
+      if (!battingTeamId || !bowlingTeamId) {
+        throw new Error("Unable to identify both teams for the toss.");
+      }
+      const startResponse = await matchAPI.start(matchId, {
+        tossWinnerTeamId,
+        tossDecision,
+        toss: tossInfo,
+      });
+
+      const startedMatchPayload = normalizeResponse(startResponse);
+      const returnedMatch =
+        startedMatchPayload?.match ||
+        startedMatchPayload?.data ||
+        startedMatchPayload;
+      const liveMatch = {
+        ...selectedMatch,
+        ...(returnedMatch && typeof returnedMatch === "object"
+          ? returnedMatch
+          : {}),
+        status: "LIVE",
+        toss: tossInfo,
+      };
+
+      const inningsResponse = await inningsAPI.getCurrent(Number(matchId));
+      const inningsPayload = normalizeResponse(inningsResponse);
+      const startedInnings = Array.isArray(inningsPayload)
+        ? inningsPayload[inningsPayload.length - 1]
+        : inningsPayload?.data || inningsPayload;
+
+      if (Number(startedInnings?.inningsNumber) !== 1) {
+        throw new Error(
+          "The API did not return the first innings after starting the match.",
+        );
+      }
+
+      const persistedBattingTeamId =
+        startedInnings?.battingTeam?.id ??
+        startedInnings?.battingTeamId ??
+        startedInnings?.batting_team_id;
+
+      if (persistedBattingTeamId == null) {
+        throw new Error(
+          "The API did not return the first-innings batting team.",
+        );
+      }
+
+      if (Number(persistedBattingTeamId) !== Number(battingTeamId)) {
+        const persistedTeamName =
+          startedInnings?.battingTeam?.teamName ||
+          startedInnings?.battingTeam?.name ||
+          `Team ${persistedBattingTeamId}`;
+        const selectedTeamName = didTeam1BatFirst ? team1Name : team2Name;
+        throw new Error(
+          `The API saved ${persistedTeamName} to bat, but ${selectedTeamName} was selected.`,
+        );
+      }
+
+      setMatches((previousMatches) =>
+        previousMatches.map((item) =>
+          String(getMatchId(item)) === String(matchId) ? liveMatch : item,
+        ),
+      );
+      setLastAction(tossInfo);
+      await initializeMatch(liveMatch, Number(persistedBattingTeamId));
+    } catch (err) {
+      console.error("START MATCH WITH TOSS ERROR:", err);
       setError(
         err?.response?.data?.message ||
           err?.message ||
-          "Unable to start match.",
+          "Unable to start match with toss.",
       );
     } finally {
       setSaving(false);
     }
   };
-
-  /* =======================================================
-     ANOTHER MATCH
-  ======================================================= */
 
   const handleAnotherMatch = () => {
     setSuperOverActive(false);
@@ -1297,12 +1472,7 @@ export default function Scoreboard() {
     setSelectedMatch(null);
     setMatchId("");
     resetScoreboardUI();
-    setShowCompletedMatchList(false);
   };
-
-  /* =======================================================
-     BALL ENTRY
-  ======================================================= */
 
   const createBallEntry = ({
     label,
@@ -1312,39 +1482,23 @@ export default function Scoreboard() {
     legalBall = true,
     wicketType = "",
     description = "",
-  }) => {
-    return {
-      id: `${Date.now()}-${Math.random()}`,
-
-      label,
-
-      teamRuns: Number(teamRuns || 0),
-
-      batsmanRuns: Number(batsmanRuns || 0),
-
-      wicket: Boolean(wicket),
-
-      legalBall: Boolean(legalBall),
-
-      wicketType,
-
-      description,
-
-      overBallNumber: currentOverBalls.length + 1,
-
-      striker: strikerName,
-
-      nonStriker: nonStrikerName,
-
-      bowler: bowlerName,
-
-      timestamp: new Date().toLocaleTimeString(),
-    };
-  };
-
-  /* =======================================================
-     CORE DELIVERY FUNCTION
-  ======================================================= */
+    dismissedBatter = "STRIKER",
+  }) => ({
+    id: `${Date.now()}-${Math.random()}`,
+    label,
+    teamRuns: Number(teamRuns || 0),
+    batsmanRuns: Number(batsmanRuns || 0),
+    wicket: Boolean(wicket),
+    legalBall: Boolean(legalBall),
+    wicketType,
+    dismissedBatter: wicket ? dismissedBatter : "",
+    description,
+    overBallNumber: currentOverBalls.length + 1,
+    striker: strikerName,
+    nonStriker: nonStrikerName,
+    bowler: bowlerName,
+    timestamp: new Date().toLocaleTimeString(),
+  });
 
   const recordDelivery = async ({
     runs = 0,
@@ -1354,6 +1508,7 @@ export default function Scoreboard() {
     legalBall = true,
     wicketType = "",
     description = "",
+    dismissedBatter = "STRIKER",
   }) => {
     if (!canUpdate) {
       setError("You do not have permission to update scores.");
@@ -1376,12 +1531,11 @@ export default function Scoreboard() {
     }
 
     if (!strikerName || !nonStrikerName || !bowlerName) {
-      setError("Please enter striker, non-striker and bowler before scoring.");
+      setError("Please select both batters and a bowler before scoring.");
       return false;
     }
 
     const numericRuns = Number(runs || 0);
-
     const numericBatsmanRuns =
       batsmanRuns === null ? numericRuns : Number(batsmanRuns || 0);
 
@@ -1399,103 +1553,56 @@ export default function Scoreboard() {
       setSaving(true);
       setError("");
 
-      /* ---------------------------------------------------
-         SEND TO BACKEND
-      --------------------------------------------------- */
-
       await scoreAPI.recordBall({
         matchId: Number(matchId),
-
+        striker: strikerName,
+        nonStriker: nonStrikerName,
+        bowler: bowlerName,
         runs: numericRuns,
-
         wicket: Boolean(wicket),
-
         ballType: label,
-
         batsmanRuns: numericBatsmanRuns,
-
         wicketType: wicket ? wicketType : null,
-
         description: description || null,
-
         legalBall: Boolean(legalBall),
       });
 
-      /* ---------------------------------------------------
-         SCORE UPDATE
-      --------------------------------------------------- */
-
       const previousScore = score;
-
       const newRuns = Number(previousScore.runs || 0) + numericRuns;
-
       const newWickets = Number(previousScore.wickets || 0) + (wicket ? 1 : 0);
-
       const newBalls = Number(previousScore.balls || 0) + (legalBall ? 1 : 0);
-
       const newOvers = formatOvers(newBalls);
-
-      /* ---------------------------------------------------
-         STRIKER UPDATE
-      --------------------------------------------------- */
 
       const updatedStriker = {
         ...previousScore.striker,
-
         name: strikerName,
-
         runs: Number(previousScore.striker?.runs || 0) + numericBatsmanRuns,
-
         balls: Number(previousScore.striker?.balls || 0) + (legalBall ? 1 : 0),
-
         fours:
           Number(previousScore.striker?.fours || 0) +
           (numericBatsmanRuns === 4 ? 1 : 0),
-
         sixes:
           Number(previousScore.striker?.sixes || 0) +
           (numericBatsmanRuns === 6 ? 1 : 0),
       };
 
-      /* ---------------------------------------------------
-         BOWLER UPDATE
-      --------------------------------------------------- */
-
       const updatedBowler = {
         ...previousScore.bowler,
-
         name: bowlerName,
-
         runs: Number(previousScore.bowler?.runs || 0) + numericRuns,
-
         wickets: Number(previousScore.bowler?.wickets || 0) + (wicket ? 1 : 0),
-
         balls: Number(previousScore.bowler?.balls || 0) + (legalBall ? 1 : 0),
       };
 
-      /* ---------------------------------------------------
-         UPDATE SCORE
-      --------------------------------------------------- */
-
       setScore((prev) => ({
         ...prev,
-
         runs: newRuns,
-
         wickets: newWickets,
-
         balls: newBalls,
-
         overs: newOvers,
-
         striker: updatedStriker,
-
         bowler: updatedBowler,
       }));
-
-      /* ---------------------------------------------------
-         DISPLAY ENTRY
-      --------------------------------------------------- */
 
       const entry = createBallEntry({
         label,
@@ -1505,81 +1612,63 @@ export default function Scoreboard() {
         legalBall,
         wicketType,
         description,
+        dismissedBatter,
       });
 
-      setCurrentOverBalls((prev) => {
-        const next = [...prev, entry];
-
-        return next;
-      });
-
+      setCurrentOverBalls((prev) => [...prev, entry]);
       setHistory((prev) => [
         ...prev,
-
         {
           ...entry,
-
           previousScore: {
             ...previousScore,
-
-            striker: {
-              ...previousScore.striker,
-            },
-
-            nonStriker: {
-              ...previousScore.nonStriker,
-            },
-
-            bowler: {
-              ...previousScore.bowler,
-            },
+            striker: { ...previousScore.striker },
+            nonStriker: { ...previousScore.nonStriker },
+            bowler: { ...previousScore.bowler },
           },
         },
       ]);
 
-      /* ---------------------------------------------------
-         STRIKE ROTATION
-      --------------------------------------------------- */
-
       let shouldSwapStrike = numericBatsmanRuns % 2 === 1;
 
-      /* ---------------------------------------------------
-         WICKET
-      --------------------------------------------------- */
-
+      // Remove only the dismissed batter. The surviving batter stays at the crease.
+      const dismissedSlot =
+        dismissedBatter === "NON_STRIKER" ? "NON_STRIKER" : "STRIKER";
+      const nextStrikerName =
+        wicket && dismissedSlot === "STRIKER" ? "" : strikerName;
+      const nextNonStrikerName =
+        wicket && dismissedSlot === "NON_STRIKER" ? "" : nonStrikerName;
       if (wicket) {
-        setStrikerName("");
+        setStrikerName(nextStrikerName);
+        setNonStrikerName(nextNonStrikerName);
         setScore((prev) => ({
           ...prev,
-          striker: {
-            ...emptyBatsman,
-          },
+          striker:
+            dismissedSlot === "STRIKER"
+              ? { ...emptyBatsman }
+              : { ...prev.striker, name: strikerName },
+          nonStriker:
+            dismissedSlot === "NON_STRIKER"
+              ? { ...emptyBatsman }
+              : { ...prev.nonStriker, name: nonStrikerName },
         }));
+        setLastAction(
+          `${dismissedSlot === "STRIKER" ? strikerName : nonStrikerName} is out. Select a new batter.`,
+        );
       }
-
-      /* ---------------------------------------------------
-         END OF OVER
-      --------------------------------------------------- */
 
       if (legalBall && newBalls % 6 === 0) {
         shouldSwapStrike = !shouldSwapStrike;
-
         setCurrentOverBalls([]);
-
-        setBowlerChangeRequired(true);
-
+        // A Super Over is a single over, so no new bowler is needed.
+        setBowlerChangeRequired(!superOverActive);
         setNextBowlerName("");
-
         setLastAction(
           `${label || "Ball"} recorded. Over completed. Enter new bowler.`,
         );
       } else {
         setLastAction(`${label || "Ball"} recorded successfully.`);
       }
-
-      /* ---------------------------------------------------
-         STRIKE SWAP
-      --------------------------------------------------- */
 
       if (!wicket && shouldSwapStrike) {
         const rotatedStriker = nonStrikerName;
@@ -1590,22 +1679,32 @@ export default function Scoreboard() {
 
         setScore((prev) => ({
           ...prev,
-          striker: {
-            ...prev.nonStriker,
-            name: rotatedStriker,
-          },
-          nonStriker: {
-            ...prev.striker,
-            name: rotatedNonStriker,
-          },
+          striker: { ...prev.nonStriker, name: rotatedStriker },
+          nonStriker: { ...prev.striker, name: rotatedNonStriker },
         }));
       }
 
-      /* ---------------------------------------------------
-         TARGET CHECK
-      --------------------------------------------------- */
+      const activeStrikerAfterBall = wicket
+        ? nextStrikerName
+        : shouldSwapStrike
+          ? nonStrikerName
+          : strikerName;
+      const activeNonStrikerAfterBall = wicket
+        ? nextNonStrikerName
+        : shouldSwapStrike
+          ? strikerName
+          : nonStrikerName;
+      await persistActivePlayers(
+        matchId,
+        activeStrikerAfterBall,
+        activeNonStrikerAfterBall,
+        bowlerName,
+      );
 
       const target = Number(previousScore.target || 0);
+      const maxWicketsForInnings = superOverActive
+        ? SUPER_OVER_MAX_WICKETS
+        : 10;
 
       if (target > 0 && newRuns >= target) {
         const result = getFinalMatchResult(newRuns, newWickets);
@@ -1641,11 +1740,7 @@ export default function Scoreboard() {
         }
       }
 
-      /* ---------------------------------------------------
-         ALL OUT
-      --------------------------------------------------- */
-
-      if (newWickets >= 10) {
+      if (newWickets >= maxWicketsForInnings) {
         setInningsCompleted(true);
 
         if (target > 0 && !matchCompleted) {
@@ -1656,14 +1751,16 @@ export default function Scoreboard() {
           setLastAction(result.result);
 
           try {
-            await matchAPI.update(matchId, {
-              ...selectedMatch,
-              status: "COMPLETED",
-              team1Score: result.firstInningsScore,
-              team2Score: result.secondInningsScore,
-              result: result.result,
-              winner: result.winner,
-            });
+            await matchAPI.update(
+              matchId,
+              buildMatchUpdatePayload(selectedMatch, {
+                status: "COMPLETED",
+                team1Score: result.firstInningsScore,
+                team2Score: result.secondInningsScore,
+                result: result.result,
+                winner: result.winner,
+              }),
+            );
 
             setSelectedMatch((previous) => ({
               ...previous,
@@ -1683,29 +1780,40 @@ export default function Scoreboard() {
         }
       }
 
+      // Super Over: the innings also ends when the 6 legal balls are bowled.
+      if (
+        superOverActive &&
+        newWickets < maxWicketsForInnings &&
+        !(target > 0 && newRuns >= target) &&
+        newBalls >= SUPER_OVER_MAX_BALLS
+      ) {
+        setInningsCompleted(true);
+
+        if (target > 0) {
+          await finalizeMatch(getFinalMatchResult(newRuns, newWickets));
+        } else {
+          setLastAction(
+            "Super Over innings complete. Start the second innings.",
+          );
+        }
+      }
+
       return true;
     } catch (err) {
       console.error("RECORD BALL ERROR:", err);
-
       setError(
         err?.response?.data?.message ||
           err?.message ||
           "Unable to record delivery.",
       );
-
       return false;
     } finally {
       setSaving(false);
     }
   };
 
-  /* =======================================================
-     NORMAL RUN
-  ======================================================= */
-
   const handleRuns = async (runs) => {
     setSelectedRuns(runs);
-
     await recordDelivery({
       runs,
       batsmanRuns: runs,
@@ -1715,13 +1823,8 @@ export default function Scoreboard() {
     });
   };
 
-  /* =======================================================
-     DOT BALL
-  ======================================================= */
-
   const handleDotBall = async () => {
     setSelectedRuns(0);
-
     await recordDelivery({
       runs: 0,
       batsmanRuns: 0,
@@ -1731,52 +1834,28 @@ export default function Scoreboard() {
     });
   };
 
-  /* =======================================================
-     SIMPLE WIDE
-  ======================================================= */
-
-  const handleWide = async () => {
-    await recordDelivery({
-      runs: 1,
-      batsmanRuns: 0,
-      wicket: false,
-      label: "WD",
-      legalBall: false,
-    });
+  const handleWide = () => {
+    setExceptionType("WIDE");
+    setExceptionRuns(0);
+    setExceptionWicket(false);
+    setShowExceptionPanel(true);
   };
 
-  /* =======================================================
-     SIMPLE NO BALL
-  ======================================================= */
-
-  const handleNoBall = async () => {
-    await recordDelivery({
-      runs: 1,
-      batsmanRuns: 0,
-      wicket: false,
-      label: "NB",
-      legalBall: false,
-    });
+  const handleNoBall = () => {
+    setExceptionType("NO_BALL");
+    setExceptionRuns(0);
+    setExceptionWicket(false);
+    setShowExceptionPanel(true);
   };
 
-  /* =======================================================
-     SIMPLE WICKET
-  ======================================================= */
-
-  const handleWicket = async () => {
-    await recordDelivery({
-      runs: 0,
-      batsmanRuns: 0,
-      wicket: true,
-      label: "W",
-      legalBall: true,
-      wicketType: "WICKET",
-    });
+  const handleWicket = () => {
+    setExceptionType("LEGAL_WICKET");
+    setExceptionRuns(0);
+    setExceptionWicket(true);
+    setExceptionWicketType("CAUGHT");
+    setExceptionDismissedBatter("STRIKER");
+    setShowExceptionPanel(true);
   };
-
-  /* =======================================================
-     MANUAL EXCEPTION
-  ======================================================= */
 
   const recordManualException = async () => {
     let totalRuns = 0;
@@ -1784,133 +1863,71 @@ export default function Scoreboard() {
     let legalBall = true;
     let label = "";
 
-    /* ---------------------------------------------------
-       NO BALL
-    --------------------------------------------------- */
-
     if (exceptionType === "NO_BALL") {
       const batRuns = Number(exceptionRuns || 0);
-
       totalRuns = 1 + batRuns;
-
       batsmanRuns = batRuns;
-
       legalBall = false;
 
-      if (exceptionWicket) {
-        label = "NB + W";
-      } else if (batRuns > 0) {
-        label = `NB + ${batRuns}`;
-      } else {
-        label = "NB";
-      }
+      if (exceptionWicket) label = "NB + W";
+      else if (batRuns > 0) label = `NB + ${batRuns}`;
+      else label = "NB";
     }
-
-    /* ---------------------------------------------------
-       WIDE
-    --------------------------------------------------- */
 
     if (exceptionType === "WIDE") {
       const wideRuns = Number(exceptionRuns || 0);
-
       totalRuns = 1 + wideRuns;
-
       batsmanRuns = 0;
-
       legalBall = false;
 
-      if (exceptionWicket) {
-        label = "WD + W";
-      } else if (wideRuns > 0) {
-        label = `WD + ${wideRuns}`;
-      } else {
-        label = "WD";
-      }
+      if (exceptionWicket) label = "WD + W";
+      else if (wideRuns > 0) label = `WD + ${wideRuns}`;
+      else label = "WD";
     }
-
-    /* ---------------------------------------------------
-       LEGAL WICKET
-    --------------------------------------------------- */
 
     if (exceptionType === "LEGAL_WICKET") {
       const batRuns = Number(exceptionRuns || 0);
-
       totalRuns = batRuns;
-
       batsmanRuns = batRuns;
-
       legalBall = true;
-
-      if (batRuns > 0) {
-        label = `${batRuns} + W`;
-      } else {
-        label = "W";
-      }
+      label = batRuns > 0 ? `${batRuns} + W` : "W";
     }
-
-    /* ---------------------------------------------------
-       RUN OUT
-    --------------------------------------------------- */
 
     if (exceptionType === "RUN_OUT") {
       const batRuns = Number(exceptionRuns || 0);
-
       totalRuns = batRuns;
-
       batsmanRuns = batRuns;
-
       legalBall = true;
-
-      if (batRuns > 0) {
-        label = `${batRuns} + W (RUN OUT)`;
-      } else {
-        label = "W (RUN OUT)";
-      }
+      label = batRuns > 0 ? `${batRuns} + W` : "W";
     }
 
     const success = await recordDelivery({
       runs: totalRuns,
-
       batsmanRuns,
-
       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-
       label,
-
       legalBall,
-
       wicketType:
         exceptionWicket || exceptionType === "RUN_OUT"
           ? exceptionWicketType || "RUN_OUT"
           : "",
-
+      dismissedBatter: exceptionDismissedBatter,
       description: exceptionDescription,
     });
 
     if (success) {
       setExceptionRuns(0);
-
       setExceptionWicket(false);
-
       setExceptionWicketType("RUN_OUT");
-
+      setExceptionDismissedBatter("STRIKER");
       setExceptionDescription("");
-
       setExceptionType("NO_BALL");
+      setShowExceptionPanel(false);
     }
   };
 
-  /* =======================================================
-     QUICK EXCEPTION BUTTONS
-  ======================================================= */
-
   const applyQuickException = async (type) => {
     if (type === "NB_W") {
-      setExceptionType("NO_BALL");
-      setExceptionRuns(0);
-      setExceptionWicket(true);
-      setExceptionWicketType("RUN_OUT");
-
       await recordDelivery({
         runs: 1,
         batsmanRuns: 0,
@@ -1919,15 +1936,9 @@ export default function Scoreboard() {
         legalBall: false,
         wicketType: "RUN_OUT",
       });
-
       return;
     }
-
     if (type === "NB_4") {
-      setExceptionType("NO_BALL");
-      setExceptionRuns(4);
-      setExceptionWicket(false);
-
       await recordDelivery({
         runs: 5,
         batsmanRuns: 4,
@@ -1935,15 +1946,9 @@ export default function Scoreboard() {
         label: "NB + 4",
         legalBall: false,
       });
-
       return;
     }
-
     if (type === "NB_6") {
-      setExceptionType("NO_BALL");
-      setExceptionRuns(6);
-      setExceptionWicket(false);
-
       await recordDelivery({
         runs: 7,
         batsmanRuns: 6,
@@ -1951,16 +1956,9 @@ export default function Scoreboard() {
         label: "NB + 6",
         legalBall: false,
       });
-
       return;
     }
-
     if (type === "WD_W") {
-      setExceptionType("WIDE");
-      setExceptionRuns(0);
-      setExceptionWicket(true);
-      setExceptionWicketType("RUN_OUT");
-
       await recordDelivery({
         runs: 1,
         batsmanRuns: 0,
@@ -1969,15 +1967,9 @@ export default function Scoreboard() {
         legalBall: false,
         wicketType: "RUN_OUT",
       });
-
       return;
     }
-
     if (type === "WD_4") {
-      setExceptionType("WIDE");
-      setExceptionRuns(4);
-      setExceptionWicket(false);
-
       await recordDelivery({
         runs: 5,
         batsmanRuns: 0,
@@ -1985,15 +1977,9 @@ export default function Scoreboard() {
         label: "WD + 4",
         legalBall: false,
       });
-
       return;
     }
-
     if (type === "WD_6") {
-      setExceptionType("WIDE");
-      setExceptionRuns(6);
-      setExceptionWicket(false);
-
       await recordDelivery({
         runs: 7,
         batsmanRuns: 0,
@@ -2001,10 +1987,8 @@ export default function Scoreboard() {
         label: "WD + 6",
         legalBall: false,
       });
-
       return;
     }
-
     if (type === "1_W") {
       await recordDelivery({
         runs: 1,
@@ -2014,10 +1998,8 @@ export default function Scoreboard() {
         legalBall: true,
         wicketType: "RUN_OUT",
       });
-
       return;
     }
-
     if (type === "2_W") {
       await recordDelivery({
         runs: 2,
@@ -2027,10 +2009,8 @@ export default function Scoreboard() {
         legalBall: true,
         wicketType: "RUN_OUT",
       });
-
       return;
     }
-
     if (type === "3_W") {
       await recordDelivery({
         runs: 3,
@@ -2040,10 +2020,8 @@ export default function Scoreboard() {
         legalBall: true,
         wicketType: "RUN_OUT",
       });
-
       return;
     }
-
     if (type === "W") {
       await recordDelivery({
         runs: 0,
@@ -2051,44 +2029,58 @@ export default function Scoreboard() {
         wicket: true,
         label: "W",
         legalBall: true,
-        wicketType: "RUN_OUT",
+        wicketType: "CAUGHT",
       });
     }
   };
 
-  /* =======================================================
-     CHANGE BOWLER
-  ======================================================= */
-
   const changeBowler = () => {
-    if (!nextBowlerName.trim()) {
-      setError("Enter the new bowler name.");
+    const selectedBowler = nextBowlerName.trim();
+
+    if (!selectedBowler) {
+      setError("Select the new bowler.");
       return;
     }
 
-    setBowlerName(nextBowlerName.trim());
+    // Same bowler cannot bowl two consecutive overs.
+    if (
+      selectedBowler.toLowerCase() ===
+      String(bowlerName || "")
+        .trim()
+        .toLowerCase()
+    ) {
+      setError(
+        "The same bowler cannot bowl consecutive overs. Select a different bowler.",
+      );
+      return;
+    }
+
+    // If the bowler already bowled earlier in this innings, keep their figures.
+    const earlierFigures =
+      rebuildPlayerStatistics(history).bowling[selectedBowler];
+
+    setBowlerName(selectedBowler);
+    void persistActivePlayers(
+      matchId,
+      strikerName,
+      nonStrikerName,
+      selectedBowler,
+    );
 
     setScore((prev) => ({
       ...prev,
-
       bowler: {
         ...emptyBowler,
-        name: nextBowlerName.trim(),
+        ...(earlierFigures || {}),
+        name: selectedBowler,
       },
     }));
 
     setNextBowlerName("");
-
     setBowlerChangeRequired(false);
-
-    setLastAction(`New bowler set: ${nextBowlerName.trim()}`);
-
+    setLastAction(`New bowler set: ${selectedBowler}`);
     setError("");
   };
-
-  /* =======================================================
-     UNDO
-  ======================================================= */
 
   const undoLastBall = async () => {
     if (!canUpdate) {
@@ -2101,90 +2093,181 @@ export default function Scoreboard() {
       return;
     }
 
-    /*
-      IMPORTANT:
-      This restores frontend state.
+    if (saving) return;
 
-      If your backend has an undo/delete-ball endpoint,
-      connect it here as well.
-    */
+    const undone = history[history.length - 1];
 
-    const last = history[history.length - 1];
+    try {
+      setSaving(true);
+      setError("");
 
-    if (!last?.previousScore) {
-      setError("Unable to restore previous score.");
-      return;
+      // 1. Undo in the database (innings, score, players, delivery record).
+      await scoreAPI.undoLastBall(Number(matchId));
+
+      // 2. Reload everything from the backend so the UI matches the database.
+      await initializeMatch(selectedMatch, activeBattingTeamId);
+
+      setLastAction(`Undo: ${undone?.label || "last delivery"}`);
+    } catch (err) {
+      console.error("UNDO ERROR:", err);
+      setError(
+        err?.response?.data?.message ||
+          (typeof err?.response?.data === "string" ? err.response.data : "") ||
+          err?.message ||
+          "Unable to undo the last delivery.",
+      );
+    } finally {
+      setSaving(false);
     }
-
-    setScore(last.previousScore);
-
-    setStrikerName(last.previousScore?.striker?.name || "");
-    setNonStrikerName(last.previousScore?.nonStriker?.name || "");
-    setBowlerName(last.previousScore?.bowler?.name || "");
-
-    setHistory((prev) => prev.slice(0, -1));
-
-    setCurrentOverBalls((prev) => {
-      if (prev.length > 0) {
-        return prev.slice(0, -1);
-      }
-
-      return [];
-    });
-
-    setBowlerChangeRequired(false);
-
-    setLastAction(`Undo: ${last.label || "last delivery"}`);
   };
 
-  /* =======================================================
-     END FIRST INNINGS
-  ======================================================= */
+  //   const selectedBowler = nextBowlerName.trim();
+  //   // A bowler cannot bowl two consecutive overs. The current bowler is
+  //   // the bowler who completed the over, so reject that same player here.
+  //   if (
+  //     selectedBowler.toLowerCase() ===
+  //     String(bowlerName || "")
+  //       .trim()
+  //       .toLowerCase()
+  //   ) {
+  //     setError(
+  //       "The same bowler cannot bowl consecutive overs. Select a different bowler.",
+  //     );
+  //     return;
+  //   }
+  //   setBowlerName(selectedBowler);
+  //   void persistActivePlayers(
+  //     matchId,
+  //     strikerName,
+  //     nonStrikerName,
+  //     selectedBowler,
+  //   );
 
-  // const endFirstInnings = async () => {
+  //   setScore((prev) => ({
+  //     ...prev,
+  //     bowler: {
+  //       ...emptyBowler,
+  //       name: selectedBowler,
+  //     },
+  //   }));
+
+  //   setNextBowlerName("");
+  //   setBowlerChangeRequired(false);
+  //   setLastAction(`New bowler set: ${selectedBowler}`);
+  //   setError("");
+  // };
+
+  // const undoLastBall = async () => {
   //   if (!canUpdate) {
-  //     setError("You do not have permission.");
+  //     setError("You do not have permission to undo.");
   //     return;
   //   }
 
-  //   if (!matchId) {
-  //     setError("Please select a match.");
+  //   if (history.length === 0) {
+  //     setError("Nothing to undo.");
   //     return;
   //   }
+
+  //   if (saving) return;
+
+  //   const last = history[history.length - 1];
 
   //   try {
   //     setSaving(true);
   //     setError("");
 
-  //     let inningsId = currentInningsId;
+  //     // First undo the delivery in the backend/database
+  //     await scoreAPI.undoLastBall(selectedMatch.id);
 
-  //     if (!inningsId) {
-  //       const response = await inningsAPI.getCurrent(matchId);
-  //       const payload = normalizeResponse(response);
-  //       const latest = Array.isArray(payload)
-  //         ? payload[payload.length - 1]
-  //         : payload?.data || payload;
-  //       inningsId = latest?.id;
-  //     }
+  //     // Fetch the updated score and delivery history from backend
+  //     const [scoreResponse, historyResponse] = await Promise.all([
+  //       scoreAPI.getCurrent(selectedMatch.id),
+  //       scoreAPI.getBallHistory(selectedMatch.id),
+  //     ]);
 
-  //     if (!inningsId) {
-  //       throw new Error("Current innings was not found.");
-  //     }
+  //     const updatedScore = scoreResponse.data;
+  //     const updatedHistory = Array.isArray(historyResponse.data)
+  //       ? historyResponse.data
+  //       : historyResponse.data?.content || [];
 
-  //     await inningsAPI.complete(inningsId);
-  //     setCurrentInningsId(inningsId);
-  //     setInningsCompleted(true);
-  //     setLastAction("First innings completed. Start the second innings.");
-  //   } catch (err) {
+  //     // Restore score from backend response
+  //     setScore((prev) => ({
+  //       ...prev,
+  //       ...updatedScore,
+  //     }));
+
+  //     // Restore delivery history from backend
+  //     setHistory(updatedHistory);
+
+  //     // Restore current over balls
+  //     const legalBalls = updatedHistory.filter((ball) => {
+  //       if (typeof ball.legalBall === "boolean") {
+  //         return ball.legalBall;
+  //       }
+
+  //       const label = String(ball.label || "").toUpperCase();
+  //       return !label.startsWith("WD") && !label.startsWith("NB");
+  //     });
+
+  //     const lastSixBalls = legalBalls.slice(-6);
+
+  //     setCurrentOverBalls(lastSixBalls.map((ball) => ball.label || "0"));
+
+  //     // Restore active players from updated score
+  //     setStrikerName(
+  //       updatedScore?.striker?.name || updatedScore?.striker || "",
+  //     );
+
+  //     setNonStrikerName(
+  //       updatedScore?.nonStriker?.name || updatedScore?.nonStriker || "",
+  //     );
+
+  //     setBowlerName(updatedScore?.bowler?.name || updatedScore?.bowler || "");
+
+  //     setBowlerChangeRequired(false);
+
+  //     setLastAction(`Undo: ${last.label || "last delivery"}`);
+  //   } catch (error) {
+  //     console.error("UNDO ERROR:", error);
+
   //     setError(
-  //       err?.response?.data?.message ||
-  //         err?.message ||
-  //         "Unable to complete first innings.",
+  //       error.response?.data?.message ||
+  //         error.response?.data?.error ||
+  //         "Unable to undo the last delivery. Please try again.",
   //     );
   //   } finally {
   //     setSaving(false);
   //   }
   // };
+
+  // const undoLastBall = async () => {
+  //   if (!canUpdate) {
+  //     setError("You do not have permission to undo.");
+  //     return;
+  //   }
+
+  //   if (history.length === 0) {
+  //     setError("Nothing to undo.");
+  //     return;
+  //   }
+
+  //   const last = history[history.length - 1];
+
+  //   if (!last?.previousScore) {
+  //     setError("Unable to restore previous score.");
+  //     return;
+  //   }
+
+  //   setScore(last.previousScore);
+  //   setStrikerName(last.previousScore?.striker?.name || "");
+  //   setNonStrikerName(last.previousScore?.nonStriker?.name || "");
+  //   setBowlerName(last.previousScore?.bowler?.name || "");
+  //   setHistory((prev) => prev.slice(0, -1));
+  //   setCurrentOverBalls((prev) => (prev.length > 0 ? prev.slice(0, -1) : []));
+  //   setBowlerChangeRequired(false);
+  //   setLastAction(`Undo: ${last.label || "last delivery"}`);
+  // };
+
   const endFirstInnings = async () => {
     if (!canUpdate) {
       setError("You do not have permission.");
@@ -2200,37 +2283,21 @@ export default function Scoreboard() {
       setSaving(true);
       setError("");
 
-      console.log("ENDING INNINGS");
-      console.log("Match ID:", matchId);
-      console.log("Current innings ID:", currentInningsId);
-
       let inningsId = currentInningsId;
-
-      // --------------------------------------------------
-      // IF WE DON'T HAVE ID, LOAD CURRENT INNINGS
-      // --------------------------------------------------
 
       if (!inningsId) {
         const response = await inningsAPI.getCurrent(Number(matchId));
-
         const data = response?.data ?? response;
-
-        console.log("CURRENT INNINGS RESPONSE:", data);
 
         if (Array.isArray(data)) {
           const liveInnings = data.find(
             (item) => String(item?.status).toUpperCase() === "LIVE",
           );
-
           inningsId = liveInnings?.id || data[data.length - 1]?.id;
         } else {
           inningsId = data?.id || data?.data?.id;
         }
       }
-
-      // --------------------------------------------------
-      // STILL NO ID
-      // --------------------------------------------------
 
       if (!inningsId) {
         throw new Error(
@@ -2238,30 +2305,18 @@ export default function Scoreboard() {
         );
       }
 
-      console.log("COMPLETING INNINGS ID:", inningsId);
-
-      // --------------------------------------------------
-      // COMPLETE BACKEND INNINGS
-      // --------------------------------------------------
-
-      const response = await inningsAPI.complete(Number(inningsId));
-
-      console.log("INNINGS COMPLETED:", response);
-
-      // --------------------------------------------------
-      // UPDATE FRONTEND
-      // --------------------------------------------------
+      await inningsAPI.complete(Number(inningsId));
 
       setCurrentInningsId(Number(inningsId));
-
       setInningsCompleted(true);
-
-      setLastAction("First innings completed. Start the second innings.");
-
+      setLastAction(
+        superOverActive
+          ? "Super Over innings completed. Start the second innings."
+          : "First innings completed. Start the second innings.",
+      );
       setError("");
     } catch (err) {
       console.error("END INNINGS ERROR:", err);
-
       setError(
         err?.response?.data?.message ||
           err?.response?.data ||
@@ -2272,59 +2327,220 @@ export default function Scoreboard() {
       setSaving(false);
     }
   };
-  /* =======================================================
-     FINAL MATCH RESULT
-  ======================================================= */
+
+  // Reload innings list + ball history so the scorecard shows every innings,
+  // including Super Over innings.
+  const refreshScorecardData = async (id = matchId) => {
+    if (!id) return;
+
+    try {
+      const inningsResponse = await inningsAPI.getByMatch(Number(id));
+      const payload = normalizeResponse(inningsResponse);
+      const rows = Array.isArray(payload)
+        ? payload
+        : payload?.data || payload?.content || payload?.innings || [];
+      setAllInnings(
+        [...rows].sort(
+          (a, b) =>
+            Number(a?.inningsNumber || 1) - Number(b?.inningsNumber || 1),
+        ),
+      );
+    } catch (refreshError) {
+      console.warn("Unable to refresh innings list:", refreshError);
+    }
+
+    try {
+      const historyResponse = await scoreAPI.getBallHistory(Number(id));
+      const payload = normalizeResponse(historyResponse);
+      const records = Array.isArray(payload)
+        ? payload
+        : payload?.data || payload?.content || [];
+      setAllDeliveryHistory(records.map(normalizeDeliveryRecord));
+    } catch (refreshError) {
+      console.warn("Unable to refresh ball history:", refreshError);
+    }
+  };
+
+  // Save a final result to the match and show it.
+  const finalizeMatch = async (result) => {
+    setMatchResult(result);
+    setMatchCompleted(true);
+    setInningsCompleted(true);
+    setLastAction(result.result);
+
+    try {
+      await matchAPI.update(
+        matchId,
+        buildMatchUpdatePayload(selectedMatch, {
+          status: "COMPLETED",
+          team1Score: result.firstInningsScore,
+          team2Score: result.secondInningsScore,
+          result: result.result,
+        }),
+      );
+
+      setSelectedMatch((previous) => ({
+        ...previous,
+        status: "COMPLETED",
+        team1Score: result.firstInningsScore ?? previous?.team1Score,
+        team2Score: result.secondInningsScore ?? previous?.team2Score,
+        result: result.result,
+        winner: result.winner,
+      }));
+
+      await loadMatches();
+      await refreshScorecardData();
+    } catch (finalizeError) {
+      console.error("FINALIZE MATCH ERROR:", finalizeError);
+      setError(
+        finalizeError?.response?.data?.message ||
+          (typeof finalizeError?.response?.data === "string"
+            ? finalizeError.response.data
+            : "") ||
+          finalizeError?.message ||
+          "Unable to save the match result.",
+      );
+    }
+  };
+
+  // Result of the second Super Over innings (chase of the first one).
+  // The main match score is kept untouched (both sides finished level);
+  // the Super Over score is reported in the result text and the summary.
+  const getSuperOverResult = (finalRuns, finalWickets) => {
+    const chasingSide = activeBattingSide;
+    const firstSide = 3 - chasingSide;
+    const chasingTeam = getTeamName(selectedMatch, chasingSide);
+    const firstTeam = getTeamName(selectedMatch, firstSide);
+    const runs = Number(finalRuns || 0);
+    const wickets = Number(finalWickets || 0);
+    const target = Number(score.target || 0);
+    const firstScore =
+      superOverFirstRuns !== null
+        ? Number(superOverFirstRuns)
+        : target > 0
+          ? target - 1
+          : 0;
+
+    const mainScore = selectedMatch?.team1Score ?? firstInningsRuns ?? null;
+
+    const superOverSummary = {
+      round: Math.floor((superOverInningsNumber - 3) / 2) + 1,
+      innings: [
+        { team: firstTeam, runs: firstScore, wickets: null },
+        { team: chasingTeam, runs, wickets },
+      ],
+    };
+
+    const base = {
+      firstInningsTeam: getTeamName(selectedMatch, 1),
+      secondInningsTeam: getTeamName(selectedMatch, 2),
+      firstInningsScore: mainScore,
+      secondInningsScore: mainScore,
+      superOverSummary,
+    };
+
+    const detail = formatSuperOverSummary(superOverSummary);
+
+    if (target > 0 && runs >= target) {
+      return {
+        ...base,
+        winner: chasingTeam,
+        winnerTeam: chasingSide,
+        result: `${chasingTeam} won by Super Over (${detail})`,
+        resultType: "WON_BY_SUPER_OVER",
+      };
+    }
+
+    if (target > 0 && runs === target - 1) {
+      return {
+        ...base,
+        winner: null,
+        winnerTeam: null,
+        result: `Super Over Tied (${detail})`,
+        resultType: "TIED",
+      };
+    }
+
+    if (target > 0 && runs < target - 1) {
+      return {
+        ...base,
+        winner: firstTeam,
+        winnerTeam: firstSide,
+        result: `${firstTeam} won by Super Over (${detail})`,
+        resultType: "WON_BY_SUPER_OVER",
+      };
+    }
+
+    return {
+      ...base,
+      winner: null,
+      winnerTeam: null,
+      result: "Match completed",
+      resultType: "COMPLETED",
+    };
+  };
 
   const getFinalMatchResult = (
     finalRuns = score.runs,
     finalWickets = score.wickets,
   ) => {
-    const team1 = getTeamName(selectedMatch, 1);
-    const team2 = getTeamName(selectedMatch, 2);
+    if (superOverActive) {
+      return getSuperOverResult(finalRuns, finalWickets);
+    }
+
+    const firstInningsSide = activeBattingSide === 1 ? 2 : 1;
+    const secondInningsSide = activeBattingSide;
+    const firstInningsTeam = getTeamName(selectedMatch, firstInningsSide);
+    const secondInningsTeam = getTeamName(selectedMatch, secondInningsSide);
     const runs = Number(finalRuns || 0);
     const wickets = Number(finalWickets || 0);
     const target = Number(score.target || 0);
+
     let firstScore =
       firstInningsRuns !== null ? Number(firstInningsRuns) : null;
 
-    if (
-      firstScore === null &&
-      selectedMatch?.team1Score !== null &&
-      selectedMatch?.team1Score !== undefined
-    ) {
-      firstScore = Number(selectedMatch.team1Score);
+    const savedFirstInningsScore =
+      firstInningsSide === 1
+        ? selectedMatch?.team1Score
+        : selectedMatch?.team2Score;
+    if (firstScore === null && savedFirstInningsScore != null) {
+      firstScore = Number(savedFirstInningsScore);
     }
     if (firstScore === null && target > 0) firstScore = target - 1;
 
-    // Check a tie before the run/wicket win branches.
-    if (firstScore !== null && runs === firstScore) {
-      return {
-        winner: null,
-        winnerTeam: null,
-        result: "Match Tied",
-        firstInningsScore: firstScore,
-        secondInningsScore: runs,
-        resultType: "TIED",
-      };
-    }
-
     if (target > 0 && runs >= target) {
       return {
-        winner: team2,
-        winnerTeam: 2,
-        result: `${team2} won by ${Math.max(0, 10 - wickets)} wickets`,
+        winner: secondInningsTeam,
+        winnerTeam: secondInningsSide,
+        result: `${secondInningsTeam} won by ${Math.max(0, 10 - wickets)} wickets`,
+        firstInningsTeam,
+        secondInningsTeam,
         firstInningsScore: firstScore,
         secondInningsScore: runs,
         resultType: "WON_BY_WICKETS",
       };
     }
 
-    if (firstScore !== null && target > 0 && runs < target) {
+    if (target > 0 && runs === target - 1) {
       return {
-        winner: team1,
-        winnerTeam: 1,
-        result: `${team1} won by ${Math.max(0, firstScore - runs)} runs`,
+        winner: null,
+        winnerTeam: null,
+        result: "Match Tied",
+        firstInningsTeam,
+        secondInningsTeam,
+        firstInningsScore: firstScore,
+        secondInningsScore: runs,
+        resultType: "TIED",
+      };
+    }
+
+    if (firstScore !== null && target > 0 && runs < target - 1) {
+      return {
+        winner: firstInningsTeam,
+        winnerTeam: firstInningsSide,
+        result: `${firstInningsTeam} won by ${Math.max(1, firstScore - runs)} runs`,
+        firstInningsTeam,
+        secondInningsTeam,
         firstInningsScore: firstScore,
         secondInningsScore: runs,
         resultType: "WON_BY_RUNS",
@@ -2335,6 +2551,8 @@ export default function Scoreboard() {
       winner: null,
       winnerTeam: null,
       result: "Match completed",
+      firstInningsTeam,
+      secondInningsTeam,
       firstInningsScore: firstScore,
       secondInningsScore: runs,
       resultType: "COMPLETED",
@@ -2359,11 +2577,12 @@ export default function Scoreboard() {
       setError("");
       const newInningsNumber = superOverActive ? superOverInningsNumber + 1 : 3;
       const pairIndex = Math.floor((newInningsNumber - 3) / 2);
-      const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-      const battingSide =
-        newInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
+      // The team that batted second (in the match, or in the previous
+      // Super Over) bats first in the new Super Over.
+      const battingSide = activeBattingSide;
       const battingTeam = battingSide === 1 ? team1Id : team2Id;
       const bowlingTeam = battingSide === 1 ? team2Id : team1Id;
+
       const response = await inningsAPI.create({
         matchId: Number(matchId),
         inningsNumber: newInningsNumber,
@@ -2377,7 +2596,8 @@ export default function Scoreboard() {
         matchId,
         buildMatchUpdatePayload(selectedMatch, {
           status: "LIVE",
-          result: null,
+          // Keeps the word "tied" so the backend does not count player stats twice.
+          result: "Match Tied - Super Over in progress",
         }),
       );
 
@@ -2385,6 +2605,7 @@ export default function Scoreboard() {
       setSuperOverActive(true);
       setSuperOverInningsNumber(newInningsNumber);
       setSuperOverFirstRuns(null);
+      setActiveBattingTeamId(Number(battingTeam));
       setScore({
         ...emptyScore,
         teamName: getTeamName(selectedMatch, battingSide),
@@ -2403,17 +2624,20 @@ export default function Scoreboard() {
       setSelectedMatch((previous) => ({
         ...previous,
         status: "LIVE",
-        result: null,
+        result: "Match Tied - Super Over in progress",
       }));
       setLastAction(
         `Super Over ${pairIndex + 1} started. ${getTeamName(selectedMatch, battingSide)} batting first.`,
       );
+      setSelectedScorecardInnings(newInningsNumber);
+      await refreshScorecardData();
     } catch (err) {
       console.error("START SUPER OVER ERROR:", err);
       setError(
         err?.response?.data?.message ||
+          (typeof err?.response?.data === "string" ? err.response.data : "") ||
           err?.message ||
-          "Unable to start Super Over. Check that the backend supports innings 3 and 4.",
+          "Unable to start Super Over.",
       );
     } finally {
       setSaving(false);
@@ -2427,13 +2651,7 @@ export default function Scoreboard() {
     }
 
     const nextInningsNumber = superOverActive ? superOverInningsNumber + 1 : 2;
-    let battingSide = 2;
-    if (superOverActive) {
-      const pairIndex = Math.floor((nextInningsNumber - 3) / 2);
-      const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-      battingSide =
-        nextInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-    }
+    const battingSide = activeBattingSide === 1 ? 2 : 1;
     const bowlingSide = 3 - battingSide;
     const battingTeamId = getTeamId(selectedMatch, battingSide);
     const bowlingTeamId = getTeamId(selectedMatch, bowlingSide);
@@ -2451,10 +2669,6 @@ export default function Scoreboard() {
       if (superOverActive) setSuperOverFirstRuns(firstRuns);
       else setFirstInningsRuns(firstRuns);
 
-      /*
-       * Avoid creating innings 2 twice.
-       * If innings 2 already exists, reuse it.
-       */
       let existingSecondInnings = null;
 
       try {
@@ -2492,11 +2706,8 @@ export default function Scoreboard() {
       await scoreAPI.resetForNewInnings(Number(matchId));
 
       setCurrentInningsId(inningsData?.id || null);
+      setActiveBattingTeamId(Number(battingTeamId));
 
-      /*
-       * Reset only the second innings UI.
-       * Do not clear firstInningsRuns.
-       */
       setScore({
         ...emptyScore,
         target: Number(
@@ -2509,11 +2720,9 @@ export default function Scoreboard() {
       setNonStrikerName("");
       setBowlerName("");
       setNextBowlerName("");
-
       setCurrentOverBalls([]);
       setHistory([]);
       setSelectedRuns(0);
-
       setInningsCompleted(false);
       setMatchCompleted(false);
       setMatchResult(null);
@@ -2525,9 +2734,10 @@ export default function Scoreboard() {
           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
         )}.`,
       );
+      setSelectedScorecardInnings(nextInningsNumber);
+      await refreshScorecardData();
     } catch (err) {
       console.error("START SECOND INNINGS ERROR:", err);
-
       setError(
         err?.response?.data?.message ||
           err?.message ||
@@ -2537,10 +2747,6 @@ export default function Scoreboard() {
       setSaving(false);
     }
   };
-
-  /* =======================================================
-     COMPLETE MATCH
-  ======================================================= */
 
   const completeMatch = async () => {
     if (!canUpdate) {
@@ -2553,67 +2759,28 @@ export default function Scoreboard() {
       return;
     }
 
+    if (superOverActive && superOverInningsNumber % 2 === 1) {
+      setError(
+        "Finish the Super Over first: end this innings and play the second one.",
+      );
+      return;
+    }
+
     try {
       setSaving(true);
       setError("");
 
-      let result;
-      if (superOverActive) {
-        const firstSuperRuns = Number(superOverFirstRuns ?? 0);
-        const secondSuperRuns = Number(score.runs || 0);
-        if (firstSuperRuns === secondSuperRuns) {
-          result = {
-            winner: null,
-            winnerTeam: null,
-            result: "Super Over Tied — another Super Over is required",
-            firstInningsScore: Number(
-              selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-            ),
-            secondInningsScore: Number(
-              selectedMatch?.team2Score ?? score.runs ?? 0,
-            ),
-            resultType: "SUPER_OVER_TIED",
-          };
-        } else {
-          // The team batting first alternates for each new Super Over pair.
-          const superOverPairIndex = Math.floor(
-            (superOverInningsNumber - 3) / 2,
-          );
-          const firstBattingTeam = superOverPairIndex % 2 === 0 ? 1 : 2;
-          const secondBattingTeam = 3 - firstBattingTeam;
-          const winnerTeam =
-            firstSuperRuns > secondSuperRuns
-              ? firstBattingTeam
-              : secondBattingTeam;
-          const winner = getTeamName(selectedMatch, winnerTeam);
-          result = {
-            winner,
-            winnerTeam,
-            result: `${winner} won the Super Over`,
-            firstInningsScore: Number(
-              selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-            ),
-            secondInningsScore: Number(selectedMatch?.team2Score ?? 0),
-            resultType: "SUPER_OVER_WIN",
-          };
-        }
-      } else {
-        result = getFinalMatchResult(
-          Number(score.runs || 0),
-          Number(score.wickets || 0),
-        );
-      }
+      let result = getFinalMatchResult(
+        Number(score.runs || 0),
+        Number(score.wickets || 0),
+      );
 
       await matchAPI.update(
         matchId,
         buildMatchUpdatePayload(selectedMatch, {
           status: "COMPLETED",
-          team1Score: superOverActive
-            ? selectedMatch?.team1Score
-            : result.firstInningsScore,
-          team2Score: superOverActive
-            ? selectedMatch?.team2Score
-            : result.secondInningsScore,
+          team1Score: result.firstInningsScore,
+          team2Score: result.secondInningsScore,
           result: result.result,
         }),
       );
@@ -2625,22 +2792,16 @@ export default function Scoreboard() {
       setSelectedMatch((previous) => ({
         ...previous,
         status: "COMPLETED",
-        team1Score: superOverActive
-          ? previous.team1Score
-          : result.firstInningsScore,
-        team2Score: superOverActive
-          ? previous.team2Score
-          : result.secondInningsScore,
+        team1Score: result.firstInningsScore,
+        team2Score: result.secondInningsScore,
         result: result.result,
         winner: result.winner,
       }));
 
       setLastAction(result.result);
-
       await loadMatches();
     } catch (err) {
       console.error("COMPLETE MATCH ERROR:", err);
-
       setError(
         err?.response?.data?.message ||
           err?.message ||
@@ -2651,10 +2812,6 @@ export default function Scoreboard() {
     }
   };
 
-  /* =======================================================
-     EXCEPTION PREVIEW
-  ======================================================= */
-
   const getExceptionPreview = () => {
     let totalRuns = 0;
     let batsmanRuns = 0;
@@ -2663,55 +2820,34 @@ export default function Scoreboard() {
 
     if (exceptionType === "NO_BALL") {
       batsmanRuns = Number(exceptionRuns || 0);
-
       totalRuns = 1 + batsmanRuns;
-
       legal = false;
-
-      if (exceptionWicket) {
-        label = "NB + W";
-      } else if (batsmanRuns > 0) {
-        label = `NB + ${batsmanRuns}`;
-      } else {
-        label = "NB";
-      }
+      if (exceptionWicket) label = "NB + W";
+      else if (batsmanRuns > 0) label = `NB + ${batsmanRuns}`;
+      else label = "NB";
     }
 
     if (exceptionType === "WIDE") {
       const additionalWideRuns = Number(exceptionRuns || 0);
-
       totalRuns = 1 + additionalWideRuns;
-
       batsmanRuns = 0;
-
       legal = false;
-
-      if (exceptionWicket) {
-        label = "WD + W";
-      } else if (additionalWideRuns > 0) {
-        label = `WD + ${additionalWideRuns}`;
-      } else {
-        label = "WD";
-      }
+      if (exceptionWicket) label = "WD + W";
+      else if (additionalWideRuns > 0) label = `WD + ${additionalWideRuns}`;
+      else label = "WD";
     }
 
     if (exceptionType === "LEGAL_WICKET") {
       batsmanRuns = Number(exceptionRuns || 0);
-
       totalRuns = batsmanRuns;
-
       legal = true;
-
       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
     }
 
     if (exceptionType === "RUN_OUT") {
       batsmanRuns = Number(exceptionRuns || 0);
-
       totalRuns = batsmanRuns;
-
       legal = true;
-
       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
     }
 
@@ -2725,26 +2861,152 @@ export default function Scoreboard() {
   };
 
   const exceptionPreview = getExceptionPreview();
+  // TARGET CHASE CALCULATIONS
+  const activeInnings = allInnings.find(
+    (item) => Number(item?.id) === Number(currentInningsId),
+  );
 
-  /* =======================================================
-     RENDER
-  ======================================================= */
+  const activeInningsNumber = Number(
+    activeInnings?.inningsNumber || selectedScorecardInnings || 1,
+  );
+
+  const chaseTarget = Number(
+    score.target ?? activeInnings?.target ?? activeInnings?.targetRuns ?? 0,
+  );
+
+  const isChaseInnings = activeInningsNumber >= 2 && chaseTarget > 0;
+
+  const chaseRuns = Number(score.runs || 0);
+
+  const matchOvers = Number(
+    selectedMatch?.overs ??
+      selectedMatch?.totalOvers ??
+      selectedMatch?.numberOfOvers ??
+      0,
+  );
+
+  const chaseTotalBalls = superOverActive
+    ? SUPER_OVER_MAX_BALLS
+    : matchOvers > 0
+      ? matchOvers * 6
+      : 0;
+
+  const chaseBallsBowled = Math.max(
+    0,
+    Number(score.balls ?? getBallCount(score.overs)),
+  );
+
+  const chaseRunsRequired = Math.max(0, chaseTarget - chaseRuns);
+
+  const chaseBallsRemaining =
+    chaseTotalBalls > 0 ? Math.max(0, chaseTotalBalls - chaseBallsBowled) : 0;
+
+  const chaseCurrentRunRate =
+    chaseBallsBowled > 0 ? (chaseRuns / chaseBallsBowled) * 6 : 0;
+
+  const chaseRequiredRunRate =
+    chaseBallsRemaining > 0
+      ? (chaseRunsRequired / chaseBallsRemaining) * 6
+      : chaseRunsRequired === 0
+        ? 0
+        : null;
+
+  const chaseCompleted = isChaseInnings && chaseRuns >= chaseTarget;
+
+  const chaseLost =
+    isChaseInnings &&
+    chaseTotalBalls > 0 &&
+    chaseBallsRemaining === 0 &&
+    chaseRunsRequired > 0;
+  // // =========================================================
+  // // TARGET CHASE CALCULATIONS
+  // // =========================================================
+
+  // const activeInnings = allInnings.find(
+  //   (item) => Number(item?.id) === Number(currentInningsId),
+  // );
+
+  // const activeInningsNumber = Number(
+  //   activeInnings?.inningsNumber || selectedScorecardInnings || 1,
+  // );
+
+  // const chaseTarget = Number(
+  //   score.target ?? activeInnings?.target ?? activeInnings?.targetRuns ?? 0,
+  // );
+
+  // const isChaseInnings = activeInningsNumber >= 2 && chaseTarget > 0;
+
+  // const chaseRuns = Number(score.runs || 0);
+
+  // // Match's allotted overs should be a whole number, e.g. 20.
+  // const matchOvers = Number(
+  //   selectedMatch?.overs ??
+  //     selectedMatch?.totalOvers ??
+  //     selectedMatch?.numberOfOvers ??
+  //     0,
+  // );
+
+  // const chaseTotalBalls = superOverActive
+  //   ? SUPER_OVER_MAX_BALLS
+  //   : matchOvers > 0
+  //     ? matchOvers * 6
+  //     : 0;
+
+  // // score.balls is the legal-ball count (integer).
+  // const chaseBallsBowled = Math.max(
+  //   0,
+  //   Number(score.balls ?? getBallCount(score.overs)),
+  // );
+
+  // const chaseRunsRequired = Math.max(0, chaseTarget - chaseRuns);
+
+  // const chaseBallsRemaining =
+  //   chaseTotalBalls > 0 ? Math.max(0, chaseTotalBalls - chaseBallsBowled) : 0;
+
+  // const chaseCurrentRunRate =
+  //   chaseBallsBowled > 0 ? (chaseRuns / chaseBallsBowled) * 6 : 0;
+
+  // const chaseRequiredRunRate =
+  //   chaseBallsRemaining > 0
+  //     ? (chaseRunsRequired / chaseBallsRemaining) * 6
+  //     : chaseRunsRequired === 0
+  //       ? 0
+  //       : null;
+
+  // const chaseCompleted = isChaseInnings && chaseRuns >= chaseTarget;
+
+  // const chaseLost =
+  //   isChaseInnings &&
+  //   chaseTotalBalls > 0 &&
+  //   chaseBallsRemaining === 0 &&
+  //   chaseRunsRequired > 0;
 
   return (
     <div className="scoreboard-page">
-      {/* ===================================================
-          TOP HEADER
-      =================================================== */}
-
       <header className="scoreboard-header">
         <div className="header-left">
-          <button
-            className="back-button"
-            onClick={() => navigate("/dashboard")}
-          >
-            <ArrowLeft size={18} />
-            Dashboard
-          </button>
+          <div className="header-left">
+            <button
+              type="button"
+              className="back-button"
+              onClick={() => {
+                const user = JSON.parse(localStorage.getItem("user") || "{}");
+                const role = normalizeRole(user?.role);
+
+                const dashboardRoutes = {
+                  [ROLES.ADMIN]: "/admin",
+                  [ROLES.ORGANIZER]: "/organizer",
+                  [ROLES.SCORER]: "/scorer",
+                  [ROLES.USER]: "/dashboard",
+                };
+
+                navigate(dashboardRoutes[role] || "/login");
+              }}
+            >
+              <ArrowLeft size={18} />
+              Dashboard
+            </button>
+          </div>
 
           <div className="page-brand">
             <div className="brand-icon">
@@ -2766,59 +3028,68 @@ export default function Scoreboard() {
         </div>
       </header>
 
-      {/* ===================================================
-          MAIN
-      =================================================== */}
-
       <main className="scoreboard-content">
-        {/* ERROR */}
-
         {error && (
           <div className="error-banner">
             <ShieldAlert size={19} />
-
             <span>{error}</span>
-
             <button onClick={() => setError("")}>
               <X size={17} />
             </button>
           </div>
         )}
 
-        {/* =================================================
-            MATCH SELECTOR
-        ================================================= */}
-
         <section className="match-selector-card">
           <div className="section-heading">
             <div>
               <span className="eyebrow">MATCH CENTER</span>
-
               <h2>Select Match</h2>
-
               <p>Choose a scheduled or live match to manage its scoreboard.</p>
             </div>
 
-            <div className="live-indicator">
-              <span />
-              LIVE SCORING
+            <div className="match-selector-actions">
+              <button
+                type="button"
+                className="create-match-action"
+                onClick={() => navigate("/matches")}
+                title="Open Matches to create a new match"
+              >
+                <Users size={16} />
+                Create Match
+              </button>
+              <div className="live-indicator">
+                <span />
+                LIVE SCORING
+              </div>
             </div>
           </div>
 
           <div className="match-select-wrapper">
             <select
               value={selectedTournamentId}
-              onChange={(event) => setSelectedTournamentId(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                setSelectedTournamentId(value);
+                try {
+                  if (value)
+                    localStorage.setItem("myvscric:lastTournamentId", value);
+                  else localStorage.removeItem("myvscric:lastTournamentId");
+                  localStorage.removeItem("myvscric:lastMatchId");
+                } catch (storageError) {
+                  console.warn(
+                    "Unable to save scoreboard selection:",
+                    storageError,
+                  );
+                }
+              }}
             >
               <option value="">Select a tournament...</option>
-
               {tournaments.map((tournament) => (
                 <option key={tournament.id} value={tournament.id}>
                   {getTournamentName(tournament)}
                 </option>
               ))}
             </select>
-
             <ChevronDown size={18} />
           </div>
 
@@ -2835,7 +3106,6 @@ export default function Scoreboard() {
                     ? "Loading matches..."
                     : "Select a match..."}
               </option>
-
               {selectedTournamentId &&
                 matches.map((match) => (
                   <option key={getMatchId(match)} value={getMatchId(match)}>
@@ -2844,14 +3114,12 @@ export default function Scoreboard() {
                   </option>
                 ))}
             </select>
-
             <ChevronDown size={18} />
           </div>
 
           {!selectedTournamentId && (
             <div className="selection-required-message">
               <Trophy size={18} />
-
               <div>
                 <strong>Select a tournament first</strong>
                 <span>Choose a tournament to load its matches.</span>
@@ -2864,25 +3132,15 @@ export default function Scoreboard() {
           )}
         </section>
 
-        {/* =================================================
-            NO MATCH
-        ================================================= */}
-
         {!selectedMatch && (
           <section className="empty-scoreboard-card">
             <div className="empty-icon">
               <CircleDot size={40} />
             </div>
-
             <h2>No Match Selected</h2>
-
             <p>Select a match above to open the live scoring center.</p>
           </section>
         )}
-
-        {/* =================================================
-            START MATCH
-        ================================================= */}
 
         {selectedMatch &&
           !matchCompleted &&
@@ -2896,13 +3154,11 @@ export default function Scoreboard() {
 
               <div className="start-match-content">
                 <span className="eyebrow">MATCH READY</span>
-
                 <h2>
                   {getTeamName(selectedMatch, 1)}
                   <span> vs </span>
                   {getTeamName(selectedMatch, 2)}
                 </h2>
-
                 <p>Start the match to begin live scoring.</p>
               </div>
 
@@ -2919,9 +3175,32 @@ export default function Scoreboard() {
             </section>
           )}
 
-        {/* =================================================
-            LIVE / COMPLETED SCORECARD
-        ================================================= */}
+        {selectedMatch &&
+          !matchCompleted &&
+          !inningsCompleted &&
+          canUpdate &&
+          getMatchStatus(selectedMatch) === "LIVE" &&
+          !selectedMatch.toss &&
+          !score.runs &&
+          !score.balls &&
+          !score.wickets && (
+            <section className="match-controls-card toss-correction-card">
+              <div>
+                <strong>Toss details are missing</strong>
+                <p>
+                  Set the toss winner and their bat-or-bowl choice before
+                  scoring begins.
+                </p>
+              </div>
+              <button
+                className="primary-action-button"
+                onClick={handleStartMatch}
+                disabled={saving}
+              >
+                Set Toss &amp; Teams
+              </button>
+            </section>
+          )}
 
         {selectedMatch &&
           (getMatchStatus(selectedMatch) === "LIVE" ||
@@ -2930,10 +3209,6 @@ export default function Scoreboard() {
             inningsCompleted ||
             matchCompleted) && (
             <>
-              {/* =================================================
-                  MATCH COMPLETED RESULT
-              ================================================= */}
-
               {matchCompleted && (
                 <section className="completed-result-banner">
                   <div className="completed-result-icon">
@@ -2942,11 +3217,11 @@ export default function Scoreboard() {
 
                   <div className="completed-result-content">
                     <span className="completed-result-label">
-                      MATCH COMPLETED
+                      {matchResult?.resultType === "TIED"
+                        ? "MATCH TIED"
+                        : "MATCH COMPLETED"}
                     </span>
-
                     <h2>{matchResult?.winner || "Match Tied"}</h2>
-
                     <p>{matchResult?.result || "Match completed"}</p>
                   </div>
 
@@ -2962,79 +3237,195 @@ export default function Scoreboard() {
 
               {matchCompleted &&
                 matchResult?.resultType === "TIED" &&
-                !superOverActive && (
+                canUpdate && (
                   <section className="match-controls-card">
                     <p>
-                      The match is tied. Start a Super Over to decide the
-                      winner.
+                      {superOverActive
+                        ? "The Super Over is also tied. Play another Super Over to decide the winner, or leave the match as a tie."
+                        : "The scores are level. Start a Super Over to decide the winner, or leave the match as a tie."}
                     </p>
                     <button
                       className="primary-action-button"
                       onClick={startSuperOver}
                       disabled={saving}
                     >
-                      <Zap size={16} /> Start Super Over
+                      <Zap size={16} />{" "}
+                      {superOverActive
+                        ? "Start Another Super Over"
+                        : "Start Super Over"}
                     </button>
                   </section>
                 )}
 
-              {matchCompleted &&
-                matchResult?.resultType === "SUPER_OVER_TIED" && (
-                  <section className="match-controls-card">
-                    <p>
-                      The Super Over is tied. Start another Super Over to decide
-                      the winner.
-                    </p>
-                    <button
-                      className="primary-action-button"
-                      onClick={startSuperOver}
-                      disabled={saving}
-                    >
-                      <Zap size={16} /> Start Another Super Over
-                    </button>
-                  </section>
-                )}
+              {matchCompleted && matchResult?.superOverSummary && (
+                <section className="match-controls-card">
+                  <p>
+                    <strong>
+                      Super Over {matchResult.superOverSummary.round}:
+                    </strong>{" "}
+                    {formatSuperOverSummary(matchResult.superOverSummary)}
+                  </p>
+                </section>
+              )}
 
               {matchCompleted && matchResult && (
                 <section className="final-score-card">
                   <div className="final-score-team">
-                    <span>{getTeamName(selectedMatch, 1)}</span>
-
+                    <span>
+                      {matchResult.firstInningsTeam ||
+                        getTeamName(selectedMatch, 1)}
+                    </span>
                     <strong>{matchResult.firstInningsScore ?? "—"}</strong>
                   </div>
 
                   <div className="final-score-vs">VS</div>
 
                   <div className="final-score-team">
-                    <span>{getTeamName(selectedMatch, 2)}</span>
-
+                    <span>
+                      {matchResult.secondInningsTeam ||
+                        getTeamName(selectedMatch, 2)}
+                    </span>
                     <strong>{matchResult.secondInningsScore ?? "—"}</strong>
                   </div>
                 </section>
               )}
 
-              {/* SCORE HERO */}
-
               <section className="score-hero">
+                {/* =====================================================
+    TARGET CHASE PANEL
+===================================================== */}
+
+                {isChaseInnings && (
+                  <section className="target-chase-card">
+                    <div className="target-chase-header">
+                      <div>
+                        <span className="eyebrow">SECOND INNINGS</span>
+                        <h3>Target Chase</h3>
+                      </div>
+
+                      <div className="chase-target-badge">
+                        TARGET {chaseTarget}
+                      </div>
+                    </div>
+
+                    {chaseCompleted ? (
+                      <div className="chase-result-message success">
+                        <Trophy size={24} />
+
+                        <div>
+                          <strong>Target Achieved!</strong>
+                          <span>
+                            {chaseRunsRequired === 0
+                              ? "The batting team has successfully chased the target."
+                              : ""}
+                          </span>
+                        </div>
+                      </div>
+                    ) : chaseLost ? (
+                      <div className="chase-result-message danger">
+                        <Flag size={24} />
+
+                        <div>
+                          <strong>Target Not Achieved</strong>
+                          <span>
+                            The required runs could not be scored within the
+                            allotted balls.
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="chase-main-stats">
+                          <div className="chase-stat">
+                            <span>RUNS REQUIRED</span>
+                            <strong>{chaseRunsRequired}</strong>
+                          </div>
+
+                          <div className="chase-stat">
+                            <span>BALLS REMAINING</span>
+                            <strong>
+                              {chaseTotalBalls > 0 ? chaseBallsRemaining : "—"}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="chase-rate-grid">
+                          <div className="chase-rate-item">
+                            <span>REQUIRED RUN RATE</span>
+                            <strong>
+                              {chaseRequiredRunRate === null
+                                ? "—"
+                                : chaseRequiredRunRate.toFixed(2)}
+                            </strong>
+                          </div>
+
+                          <div className="chase-rate-item">
+                            <span>CURRENT RUN RATE</span>
+                            <strong>{chaseCurrentRunRate.toFixed(2)}</strong>
+                          </div>
+                        </div>
+
+                        <div className="chase-progress-track">
+                          <div
+                            className="chase-progress-fill"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                (chaseRuns / chaseTarget) * 100,
+                              )}%`,
+                            }}
+                          />
+                        </div>
+
+                        <div className="chase-footer">
+                          <span>
+                            {chaseRuns} / {chaseTarget} runs
+                          </span>
+
+                          <span>
+                            {chaseTotalBalls > 0
+                              ? `${chaseBallsRemaining} balls left`
+                              : "Overs information unavailable"}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </section>
+                )}
                 <div className="score-hero-top">
                   <div>
                     <span className="eyebrow">
                       {superOverActive ? "SUPER OVER · " : ""}
-                      {score.teamName || getTeamName(selectedMatch, 1)}
+                      {battingTeamNameForPlayers ||
+                        score.teamName ||
+                        getTeamName(selectedMatch, 1)}
                     </span>
-
+                    <div className="score-innings-teams">
+                      <span>
+                        <strong>Batting</strong>
+                        {battingTeamNameForPlayers ||
+                          score.teamName ||
+                          getTeamName(selectedMatch, 1)}
+                      </span>
+                      <span>
+                        <strong>Bowling</strong>
+                        {bowlingTeamNameForPlayers ||
+                          getTeamName(
+                            selectedMatch,
+                            activeBattingSide === 1 ? 2 : 1,
+                          )}
+                      </span>
+                    </div>
                     <h2>
                       {score.runs}
                       <span>/</span>
                       {score.wickets}
                     </h2>
-
                     <p>{score.overs} overs</p>
                   </div>
 
                   <div className="target-box">
                     <span>TARGET</span>
-
                     <strong>{score.target || "—"}</strong>
                   </div>
                 </div>
@@ -3044,12 +3435,10 @@ export default function Scoreboard() {
                     <Clock3 size={15} />
                     {score.overs} Overs
                   </div>
-
                   <div>
                     <Zap size={15} />
                     {score.balls} Legal Balls
                   </div>
-
                   <div>
                     <Flag size={15} />
                     {score.wickets} Wickets
@@ -3057,34 +3446,23 @@ export default function Scoreboard() {
                 </div>
               </section>
 
-              {/* LAST ACTION */}
-
               {lastAction && (
                 <div className="last-action">
                   <Zap size={17} />
-
                   <span>{lastAction}</span>
                 </div>
               )}
-
-              {/* =================================================
-                  NEW BOWLER
-              ================================================= */}
 
               {bowlerChangeRequired && (
                 <section className="new-bowler-card">
                   <div className="new-bowler-icon">
                     <Users size={23} />
                   </div>
-
                   <div className="new-bowler-text">
                     <span className="eyebrow">OVER COMPLETED</span>
-
                     <h3>Enter New Bowler</h3>
-
                     <p>The next legal delivery requires a new bowler.</p>
                   </div>
-
                   <div className="new-bowler-form">
                     <select
                       value={nextBowlerName}
@@ -3098,13 +3476,22 @@ export default function Scoreboard() {
                           ? "Loading bowlers..."
                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
                       </option>
-                      {bowlingTeamPlayers.map((player) => (
-                        <option key={player.id} value={player.name}>
-                          {player.name}
-                        </option>
-                      ))}
+                      {bowlingTeamPlayers
+                        .filter(
+                          (player) =>
+                            String(player.name || "")
+                              .trim()
+                              .toLowerCase() !==
+                            String(bowlerName || "")
+                              .trim()
+                              .toLowerCase(),
+                        )
+                        .map((player) => (
+                          <option key={player.id} value={player.name}>
+                            {player.name}
+                          </option>
+                        ))}
                     </select>
-
                     <button onClick={changeBowler} disabled={saving}>
                       Save Bowler
                     </button>
@@ -3112,26 +3499,31 @@ export default function Scoreboard() {
                 </section>
               )}
 
-              {/* =================================================
-                  PLAYERS
-              ================================================= */}
-
               <section className="players-grid">
-                {/* STRIKER */}
-
                 <div className="player-card striker-card">
                   <div className="player-card-header">
                     <span className="player-role">STRIKER</span>
-
                     <div className="batting-dot" />
                   </div>
 
                   <div className="player-name">
                     <User size={18} />
-
                     <select
                       value={strikerName}
-                      onChange={(e) => setStrikerName(e.target.value)}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setStrikerName(value);
+                        setScore((prev) => ({
+                          ...prev,
+                          striker: { ...prev.striker, name: value },
+                        }));
+                        void persistActivePlayers(
+                          matchId,
+                          value,
+                          nonStrikerName,
+                          bowlerName,
+                        );
+                      }}
                       disabled={!canUpdate || matchCompleted || playersLoading}
                     >
                       <option value="">
@@ -3149,7 +3541,6 @@ export default function Scoreboard() {
 
                   <div className="player-stat">
                     <strong>{score.striker?.runs || 0}</strong>
-
                     <span>({score.striker?.balls || 0})</span>
                   </div>
 
@@ -3157,14 +3548,11 @@ export default function Scoreboard() {
                     <span>
                       4s <strong>{score.striker?.fours || 0}</strong>
                     </span>
-
                     <span>
                       6s <strong>{score.striker?.sixes || 0}</strong>
                     </span>
                   </div>
                 </div>
-
-                {/* NON STRIKER */}
 
                 <div className="player-card">
                   <div className="player-card-header">
@@ -3173,10 +3561,22 @@ export default function Scoreboard() {
 
                   <div className="player-name">
                     <User size={18} />
-
                     <select
                       value={nonStrikerName}
-                      onChange={(e) => setNonStrikerName(e.target.value)}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setNonStrikerName(value);
+                        setScore((prev) => ({
+                          ...prev,
+                          nonStriker: { ...prev.nonStriker, name: value },
+                        }));
+                        void persistActivePlayers(
+                          matchId,
+                          strikerName,
+                          value,
+                          bowlerName,
+                        );
+                      }}
                       disabled={!canUpdate || matchCompleted || playersLoading}
                     >
                       <option value="">
@@ -3196,7 +3596,6 @@ export default function Scoreboard() {
 
                   <div className="player-stat">
                     <strong>{score.nonStriker?.runs || 0}</strong>
-
                     <span>({score.nonStriker?.balls || 0})</span>
                   </div>
 
@@ -3204,14 +3603,11 @@ export default function Scoreboard() {
                     <span>
                       4s <strong>{score.nonStriker?.fours || 0}</strong>
                     </span>
-
                     <span>
                       6s <strong>{score.nonStriker?.sixes || 0}</strong>
                     </span>
                   </div>
                 </div>
-
-                {/* BOWLER */}
 
                 <div className="player-card bowler-card">
                   <div className="player-card-header">
@@ -3220,10 +3616,18 @@ export default function Scoreboard() {
 
                   <div className="player-name">
                     <User size={18} />
-
                     <select
                       value={bowlerName}
-                      onChange={(e) => setBowlerName(e.target.value)}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setBowlerName(value);
+                        void persistActivePlayers(
+                          matchId,
+                          strikerName,
+                          nonStrikerName,
+                          value,
+                        );
+                      }}
                       disabled={!canUpdate || matchCompleted || playersLoading}
                     >
                       <option value="">
@@ -3241,32 +3645,74 @@ export default function Scoreboard() {
 
                   <div className="bowler-stat-line">
                     <strong>{score.bowler?.runs || 0}</strong>
-
                     <span>runs</span>
-
                     <strong>{score.bowler?.wickets || 0}</strong>
-
                     <span>wickets</span>
                   </div>
 
                   <div className="bowler-final-overs">
                     <strong>{formatOvers(score.bowler?.balls || 0)}</strong>
-
                     <span>overs</span>
                   </div>
                 </div>
               </section>
 
-              {/* =================================================
-                  SCORING
-              ================================================= */}
+              <section className="current-over-card">
+                <div className="current-over-header">
+                  <div>
+                    <span className="eyebrow">BALL BY BALL</span>
+                    <h3>Current Over</h3>
+                  </div>
+
+                  <div className="over-number">
+                    Over{" "}
+                    {Math.floor(Number(score.balls || 0) / 6) +
+                      (Number(score.balls || 0) % 6 === 0 ? 0 : 1)}
+                  </div>
+                </div>
+
+                <div className="current-over-balls">
+                  {currentOverBalls.length === 0 && (
+                    <div className="empty-over">No deliveries recorded yet</div>
+                  )}
+
+                  {currentOverBalls.map((ball) => (
+                    <div
+                      key={ball.id}
+                      className={`ball-result ${
+                        ball.wicket ? "ball-wicket" : ""
+                      } ${!ball.legalBall ? "ball-extra" : ""}`}
+                      title={ball.description || ball.label}
+                    >
+                      <strong>{ball.label}</strong>
+                      {ball.wicket && (
+                        <span className="ball-wicket-mark">W</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="over-legend">
+                  <span>
+                    <i className="legend-dot legal" />
+                    Legal
+                  </span>
+                  <span>
+                    <i className="legend-dot extra" />
+                    Extra
+                  </span>
+                  <span>
+                    <i className="legend-dot wicket" />
+                    Wicket
+                  </span>
+                </div>
+              </section>
 
               {canUpdate && !matchCompleted && (
                 <section className="scoring-card">
                   <div className="scoring-header">
                     <div>
                       <span className="eyebrow">LIVE SCORING</span>
-
                       <h3>Record Delivery</h3>
                     </div>
 
@@ -3274,8 +3720,6 @@ export default function Scoreboard() {
                       Selected <strong>{selectedRuns}</strong>
                     </div>
                   </div>
-
-                  {/* RUNS */}
 
                   <div className="run-buttons">
                     <button onClick={handleDotBall} className="run-button dot">
@@ -3294,8 +3738,6 @@ export default function Scoreboard() {
                       </button>
                     ))}
                   </div>
-
-                  {/* SIMPLE SPECIALS */}
 
                   <div className="special-buttons">
                     <button
@@ -3320,19 +3762,13 @@ export default function Scoreboard() {
                     </button>
                   </div>
 
-                  {/* =================================================
-                      MANUAL EXCEPTION
-                  ================================================= */}
-
                   <div className="manual-exception-wrapper">
                     <button
                       className="manual-exception-toggle"
                       onClick={() => setShowExceptionPanel((prev) => !prev)}
                     >
                       <ShieldAlert size={18} />
-
                       <span>Manual Exception Scoring</span>
-
                       <ChevronDown
                         size={18}
                         className={showExceptionPanel ? "rotate" : ""}
@@ -3344,16 +3780,12 @@ export default function Scoreboard() {
                         <div className="exception-header">
                           <div>
                             <span className="eyebrow">ADVANCED SCORING</span>
-
                             <h4>Manual Exception</h4>
-
                             <p>
                               Record unusual delivery combinations manually.
                             </p>
                           </div>
                         </div>
-
-                        {/* QUICK OPTIONS */}
 
                         <div className="exception-section">
                           <label>QUICK EXCEPTIONS</label>
@@ -3395,13 +3827,6 @@ export default function Scoreboard() {
                             </button>
 
                             <button
-                              onClick={() => applyQuickException("WD_6")}
-                              className="quick-exception"
-                            >
-                              WD + 6
-                            </button>
-
-                            <button
                               onClick={() => applyQuickException("1_W")}
                               className="quick-exception runout"
                             >
@@ -3431,15 +3856,12 @@ export default function Scoreboard() {
                           </div>
                         </div>
 
-                        {/* CUSTOM */}
-
                         <div className="exception-section">
                           <label>CUSTOM DELIVERY</label>
 
                           <div className="exception-input-grid">
                             <div className="exception-field">
                               <span>Delivery Type</span>
-
                               <select
                                 value={exceptionType}
                                 onChange={(e) =>
@@ -3447,13 +3869,10 @@ export default function Scoreboard() {
                                 }
                               >
                                 <option value="NO_BALL">No Ball</option>
-
                                 <option value="WIDE">Wide</option>
-
                                 <option value="LEGAL_WICKET">
                                   Legal Ball + Wicket
                                 </option>
-
                                 <option value="RUN_OUT">Run Out</option>
                               </select>
                             </div>
@@ -3486,36 +3905,74 @@ export default function Scoreboard() {
                                   setExceptionWicket(e.target.checked)
                                 }
                               />
-
                               <span>Wicket on this delivery</span>
                             </label>
                           )}
 
                           {(exceptionWicket || exceptionType === "RUN_OUT") && (
-                            <div className="exception-field wicket-type-field">
-                              <span>Wicket Type</span>
+                            <>
+                              <div className="exception-field wicket-type-field">
+                                <span>Wicket Type</span>
 
-                              <select
-                                value={exceptionWicketType}
-                                onChange={(e) =>
-                                  setExceptionWicketType(e.target.value)
-                                }
-                              >
-                                <option value="RUN_OUT">Run Out</option>
+                                <select
+                                  value={exceptionWicketType}
+                                  onChange={(e) =>
+                                    setExceptionWicketType(e.target.value)
+                                  }
+                                >
+                                  <option value="RUN_OUT">Run Out</option>
+                                  <option value="STUMPED">Stumped</option>
+                                  <option value="CAUGHT">Caught</option>
+                                  <option value="BOWLED">Bowled</option>
+                                  <option value="LBW">LBW</option>
+                                  <option value="HIT_WICKET">Hit Wicket</option>
+                                  <option value="OTHER">Other</option>
+                                </select>
+                              </div>
 
-                                <option value="STUMPED">Stumped</option>
+                              <div className="exception-field">
+                                <span>Who got out?</span>
 
-                                <option value="CAUGHT">Caught</option>
+                                <select
+                                  value={exceptionDismissedBatter}
+                                  onChange={(e) =>
+                                    setExceptionDismissedBatter(e.target.value)
+                                  }
+                                >
+                                  <option value="STRIKER">
+                                    Striker — {strikerName || "not selected"}
+                                  </option>
 
-                                <option value="BOWLED">Bowled</option>
+                                  <option value="NON_STRIKER">
+                                    Non-striker —{" "}
+                                    {nonStrikerName || "not selected"}
+                                  </option>
+                                </select>
+                              </div>
 
-                                <option value="LBW">LBW</option>
+                              <div className="exception-field">
+                                <span>
+                                  {exceptionWicketType === "RUN_OUT"
+                                    ? "Run Out By / Fielder Name"
+                                    : exceptionWicketType === "CAUGHT"
+                                      ? "Caught By / Fielder Name"
+                                      : "Fielder Name (Optional)"}
+                                </span>
 
-                                <option value="HIT_WICKET">Hit Wicket</option>
-
-                                <option value="OTHER">Other</option>
-                              </select>
-                            </div>
+                                <input
+                                  type="text"
+                                  value={exceptionFielderName}
+                                  onChange={(e) =>
+                                    setExceptionFielderName(e.target.value)
+                                  }
+                                  placeholder={
+                                    exceptionWicketType === "RUN_OUT"
+                                      ? "Enter run out fielder name..."
+                                      : "Enter catcher / fielder name..."
+                                  }
+                                />
+                              </div>
+                            </>
                           )}
 
                           <div className="exception-field">
@@ -3532,30 +3989,24 @@ export default function Scoreboard() {
                           </div>
                         </div>
 
-                        {/* PREVIEW */}
-
                         <div className="exception-preview">
                           <div>
                             <span>BALL DISPLAY</span>
-
                             <strong>{exceptionPreview.label}</strong>
                           </div>
 
                           <div>
                             <span>TEAM RUNS</span>
-
                             <strong>+{exceptionPreview.totalRuns}</strong>
                           </div>
 
                           <div>
                             <span>BATSMAN RUNS</span>
-
                             <strong>+{exceptionPreview.batsmanRuns}</strong>
                           </div>
 
                           <div>
                             <span>BALL</span>
-
                             <strong>
                               {exceptionPreview.legal ? "LEGAL" : "ILLEGAL"}
                             </strong>
@@ -3576,18 +4027,12 @@ export default function Scoreboard() {
                 </section>
               )}
 
-              {/* =================================================
-                  HISTORY
-              ================================================= */}
-
               <section className="history-card">
                 <div className="history-header">
                   <div>
                     <span className="eyebrow">DELIVERY HISTORY</span>
-
                     <h3>Recent Balls</h3>
                   </div>
-
                   <History size={20} />
                 </div>
 
@@ -3601,13 +4046,10 @@ export default function Scoreboard() {
                       .map((ball) => (
                         <div key={ball.id} className="history-row">
                           <div className="history-ball">{ball.label}</div>
-
                           <div className="history-info">
                             <strong>{ball.striker || "Striker"}</strong>
-
                             <span>{ball.timestamp}</span>
                           </div>
-
                           <div className="history-runs">+{ball.teamRuns}</div>
                         </div>
                       ))}
@@ -3626,10 +4068,6 @@ export default function Scoreboard() {
                 )}
               </section>
 
-              {/* =================================================
-                  INNINGS CONTROLS
-              ================================================= */}
-
               {canUpdate && !matchCompleted && (
                 <section className="match-controls-card">
                   <button
@@ -3639,22 +4077,22 @@ export default function Scoreboard() {
                   >
                     <Flag size={16} />
                     {superOverActive
-                      ? `End Super Over Innings ${superOverInningsNumber % 2 === 1 ? "1" : "2"}`
+                      ? "End Super Over Innings"
                       : "End First Innings"}
                   </button>
 
-                  {inningsCompleted && !matchCompleted && (
-                    <button
-                      className="primary-action-button"
-                      onClick={startSecondInnings}
-                      disabled={saving}
-                    >
-                      <Play size={16} />
-                      {superOverActive
-                        ? "Start Super Over Innings 2"
-                        : "Start Second Innings"}
-                    </button>
-                  )}
+                  {inningsCompleted &&
+                    !matchCompleted &&
+                    !(superOverActive && superOverInningsNumber % 2 === 0) && (
+                      <button
+                        className="primary-action-button"
+                        onClick={startSecondInnings}
+                        disabled={saving}
+                      >
+                        <Play size={16} />
+                        Start Second Innings
+                      </button>
+                    )}
 
                   <button
                     className="complete-button"
@@ -3669,24827 +4107,208 @@ export default function Scoreboard() {
             </>
           )}
       </main>
-      <MatchScorecard
-        history={history}
-        score={score}
-        selectedMatch={selectedMatch}
-        strikerName={strikerName}
-        nonStrikerName={nonStrikerName}
-      />
 
-      {/* =================================================
-                  CURRENT OVER
-              ================================================= */}
-
-      <section className="current-over-card">
-        <div className="current-over-header">
-          <div>
-            <span className="eyebrow">BALL BY BALL</span>
-
-            <h3>Current Over</h3>
-          </div>
-
-          <div className="over-number">
-            Over{" "}
-            {Math.floor(Number(score.balls || 0) / 6) +
-              (Number(score.balls || 0) % 6 === 0 ? 0 : 1)}
-          </div>
-        </div>
-
-        <div className="current-over-balls">
-          {currentOverBalls.length === 0 && (
-            <div className="empty-over">No deliveries recorded yet</div>
-          )}
-
-          {currentOverBalls.map((ball) => (
-            <div
-              key={ball.id}
-              className={`ball-result ${
-                ball.wicket ? "ball-wicket" : ""
-              } ${!ball.legalBall ? "ball-extra" : ""}`}
-              title={ball.description || ball.label}
-            >
-              <strong>{ball.label}</strong>
-
-              {ball.wicket && <span className="ball-wicket-mark">W</span>}
+      {showTossModal && selectedMatch && (
+        <div className="toss-modal-overlay">
+          <section
+            className="toss-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="toss-modal-title"
+          >
+            <div className="toss-modal-heading">
+              <span className="toss-modal-kicker">MATCH SETUP</span>
+              <h2 id="toss-modal-title">Toss Result</h2>
+              <p>The toss winner chooses whether to bat or bowl first.</p>
             </div>
-          ))}
+
+            <label className="toss-modal-field">
+              <span>Toss won by</span>
+              <select
+                value={tossWinner}
+                onChange={(e) => setTossWinner(e.target.value)}
+              >
+                <option value="">Select the toss winner</option>
+                <option value={String(getTeamId(selectedMatch, 1))}>
+                  {getTeamName(selectedMatch, 1)}
+                </option>
+                <option value={String(getTeamId(selectedMatch, 2))}>
+                  {getTeamName(selectedMatch, 2)}
+                </option>
+              </select>
+            </label>
+
+            <label className="toss-modal-field">
+              <span>Winner elects to</span>
+              <select
+                value={tossDecision}
+                onChange={(e) => setTossDecision(e.target.value)}
+              >
+                <option value="BAT">Bat first</option>
+                <option value="BOWL">Bowl first</option>
+              </select>
+            </label>
+
+            <div className="toss-modal-actions">
+              <button
+                className="secondary-action-button"
+                onClick={() => setShowTossModal(false)}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+              <button
+                className="primary-action-button"
+                onClick={confirmStartWithToss}
+                disabled={saving || !tossWinner}
+              >
+                Confirm & Start
+              </button>
+            </div>
+          </section>
         </div>
+      )}
 
-        <div className="over-legend">
-          <span>
-            <i className="legend-dot legal" />
-            Legal
-          </span>
+      {selectedTournamentId && selectedMatch && (
+        <section className="match-full-scorecard-list">
+          <div
+            className="scorecard-innings-switcher"
+            role="tablist"
+            aria-label="Select innings scorecard"
+          >
+            {Array.from(
+              new Set([
+                1,
+                2,
+                ...allInnings.map((item) => Number(item?.inningsNumber || 1)),
+              ]),
+            )
+              .sort((a, b) => a - b)
+              .map((inningsNo) => {
+                const exists = allInnings.some(
+                  (item) => Number(item?.inningsNumber || 1) === inningsNo,
+                );
+                return (
+                  <button
+                    key={inningsNo}
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedScorecardInnings === inningsNo}
+                    className={`scorecard-innings-button ${selectedScorecardInnings === inningsNo ? "active" : ""}`}
+                    onClick={() => setSelectedScorecardInnings(inningsNo)}
+                  >
+                    {inningsNo === 1
+                      ? "1st Innings"
+                      : inningsNo === 2
+                        ? "2nd Innings"
+                        : `Super Over ${Math.floor((inningsNo - 3) / 2) + 1}${
+                            inningsNo % 2 === 1 ? " · 1st" : " · 2nd"
+                          }`}
+                    {exists ? <span className="innings-available-dot" /> : null}
+                  </button>
+                );
+              })}
+          </div>
 
-          <span>
-            <i className="legend-dot extra" />
-            Extra
-          </span>
+          {allInnings.length > 0 ? (
+            (() => {
+              const innings = allInnings.find(
+                (item) =>
+                  Number(item?.inningsNumber || 1) === selectedScorecardInnings,
+              );
 
-          <span>
-            <i className="legend-dot wicket" />
-            Wicket
-          </span>
-        </div>
-      </section>
+              if (!innings) {
+                return (
+                  <div className="scorecard-empty-innings">
+                    {selectedScorecardInnings >= 2
+                      ? "This innings has not started yet."
+                      : "First innings scorecard is not available yet."}
+                  </div>
+                );
+              }
 
-      {/* =====================================================
-          LOADING
-      ===================================================== */}
+              const inningsNumber = Number(innings?.inningsNumber || 1);
+              const inningsHistory = allDeliveryHistory.filter(
+                (delivery) =>
+                  getDeliveryInningsNumber(delivery) === inningsNumber,
+              );
+              const battingTeamName =
+                innings?.battingTeam?.teamName ||
+                innings?.battingTeam?.name ||
+                innings?.teamName ||
+                (Number(innings?.battingTeamId ?? innings?.batting_team_id) ===
+                Number(getTeamId(selectedMatch, 1))
+                  ? getTeamName(selectedMatch, 1)
+                  : Number(
+                        innings?.battingTeamId ?? innings?.batting_team_id,
+                      ) === Number(getTeamId(selectedMatch, 2))
+                    ? getTeamName(selectedMatch, 2)
+                    : `Innings ${inningsNumber}`);
+              const inningsBalls = getInningsTotalBalls(innings);
+              const inningsScore = {
+                ...emptyScore,
+                teamName: battingTeamName,
+                runs: Number(innings?.runs ?? innings?.totalRuns ?? 0),
+                wickets: Number(innings?.wickets ?? innings?.totalWickets ?? 0),
+                balls: inningsBalls,
+                overs: formatOvers(inningsBalls),
+                target: innings?.target ?? null,
+              };
+
+              return (
+                <MatchScorecard
+                  key={innings?.id || inningsNumber}
+                  history={inningsHistory}
+                  score={inningsScore}
+                  selectedMatch={selectedMatch}
+                  strikerName={
+                    inningsNumber ===
+                    Number(
+                      allInnings[allInnings.length - 1]?.inningsNumber || 1,
+                    )
+                      ? strikerName
+                      : ""
+                  }
+                  nonStrikerName={
+                    inningsNumber ===
+                    Number(
+                      allInnings[allInnings.length - 1]?.inningsNumber || 1,
+                    )
+                      ? nonStrikerName
+                      : ""
+                  }
+                  inningsNumber={inningsNumber}
+                />
+              );
+            })()
+          ) : selectedScorecardInnings === 1 ? (
+            <MatchScorecard
+              history={history}
+              score={score}
+              selectedMatch={selectedMatch}
+              strikerName={strikerName}
+              nonStrikerName={nonStrikerName}
+              inningsNumber={1}
+            />
+          ) : (
+            <div className="scorecard-empty-innings">
+              Second innings has not started yet.
+            </div>
+          )}
+        </section>
+      )}
 
       {(loading || saving) && (
         <div className="loading-overlay">
           <div className="loading-card">
             <div className="loading-spinner" />
-
             <strong>
               {saving ? "Saving score..." : "Loading scoreboard..."}
             </strong>
-
             <span>Please wait</span>
           </div>
         </div>
       )}
-      <style>
-        {`
-/* =========================================================
-   CRICKET COMMAND CENTER
-   PREMIUM SCOREBOARD UI
-========================================================= */
-
-:root {
-  --sb-bg: #070a10;
-  --sb-bg-2: #0b1018;
-  --sb-card: rgba(15, 21, 31, 0.88);
-  --sb-card-2: rgba(20, 27, 39, 0.94);
-  --sb-border: rgba(255, 255, 255, 0.09);
-  --sb-border-light: rgba(255, 255, 255, 0.14);
-
-  --sb-text: #f8fafc;
-  --sb-muted: #8d99aa;
-  --sb-soft: #b6c0cf;
-
-  --sb-green: #22c55e;
-  --sb-green-2: #16a34a;
-  --sb-green-soft: rgba(34, 197, 94, 0.14);
-
-  --sb-blue: #38bdf8;
-  --sb-blue-soft: rgba(56, 189, 248, 0.14);
-
-  --sb-yellow: #facc15;
-  --sb-yellow-soft: rgba(250, 204, 21, 0.14);
-
-  --sb-red: #ef4444;
-  --sb-red-soft: rgba(239, 68, 68, 0.14);
-
-  --sb-purple: #a78bfa;
-  --sb-purple-soft: rgba(167, 139, 250, 0.14);
-
-  --sb-shadow:
-    0 25px 70px rgba(0, 0, 0, 0.38),
-    0 5px 20px rgba(0, 0, 0, 0.2);
-
-  --sb-radius: 22px;
-}
-
-/* =========================================
-   MATCH SCORECARD
-========================================= */
-
-.match-scorecard {
-  width: 100%;
-  margin-bottom: 24px;
-  padding: 24px;
-  background: linear-gradient(145deg, #17212b, #101820);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 18px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-  color: #f1f5f9;
-  box-sizing: border-box;
-}
-
-/* =========================================
-   CURRENT OVER CARD
-========================================= */
-
-.current-over-card {
-  width: 100%;
-  margin: 22px 0;
-  padding: 24px;
-  background: linear-gradient(145deg, #17212b, #101820);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 18px;
-  color: #f1f5f9;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-  box-sizing: border-box;
-  transition: border-color 0.25s ease,
-              transform 0.25s ease;
-}
-
-.current-over-card:hover {
-  border-color: rgba(34, 197, 94, 0.35);
-}
-
-.current-over-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  margin-bottom: 24px;
-}
-
-.current-over-header .eyebrow {
-  display: inline-block;
-  margin-bottom: 7px;
-  color: #22c55e;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 2px;
-  text-transform: uppercase;
-}
-
-.current-over-header h3 {
-  margin: 0;
-  color: #ffffff;
-  font-size: 23px;
-  font-weight: 750;
-  letter-spacing: -0.5px;
-}
-
-/* Over number badge */
-
-.over-number {
-  flex-shrink: 0;
-  padding: 10px 16px;
-  background: rgba(34, 197, 94, 0.12);
-  border: 1px solid rgba(34, 197, 94, 0.3);
-  border-radius: 10px;
-  color: #4ade80;
-  font-size: 13px;
-  font-weight: 750;
-}
-
-/* =========================================
-   BALL-BY-BALL RESULTS
-========================================= */
-
-.current-over-balls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  min-height: 68px;
-  padding: 18px;
-  background: rgba(0, 0, 0, 0.18);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 14px;
-}
-
-.ball-result {
-  position: relative;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 48px;
-  height: 48px;
-  flex-shrink: 0;
-  background: #263544;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 50%;
-  color: #f8fafc;
-  font-size: 15px;
-  font-weight: 800;
-  box-sizing: border-box;
-  transition: transform 0.2s ease,
-              box-shadow 0.2s ease;
-}
-
-.ball-result:hover {
-  transform: translateY(-3px);
-  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.25);
-}
-
-/* Wicket ball */
-
-.ball-result.ball-wicket {
-  background: #dc2626;
-  border-color: #f87171;
-  color: #ffffff;
-  box-shadow: 0 0 12px rgba(239, 68, 68, 0.2);
-}
-
-/* Extra delivery */
-
-.ball-result.ball-extra {
-  border: 2px dashed #f59e0b;
-  color: #fcd34d;
-}
-
-/* Wicket marker */
-
-.ball-wicket-mark {
-  position: absolute;
-  top: -8px;
-  right: -7px;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 20px;
-  height: 20px;
-  background: #ffffff;
-  border: 2px solid #dc2626;
-  border-radius: 50%;
-  color: #dc2626;
-  font-size: 10px;
-  font-weight: 900;
-}
-
-/* Empty over message */
-
-.empty-over {
-  width: 100%;
-  padding: 12px 8px;
-  color: #94a3b8;
-  font-size: 13px;
-  text-align: center;
-}
-
-/* =========================================
-   OVER LEGEND
-========================================= */
-
-.over-legend {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 22px;
-  margin-top: 20px;
-  padding-top: 16px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.over-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: #cbd5e1;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.legend-dot {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-}
-
-.legend-dot.legal {
-  background: #22c55e;
-}
-
-.legend-dot.extra {
-  background: #f59e0b;
-}
-
-.legend-dot.wicket {
-  background: #ef4444;
-}
-
-/* =========================================
-   RESPONSIVE DESIGN
-========================================= */
-
-@media (max-width: 768px) {
-  .current-over-card,
-  .match-scorecard {
-    padding: 18px;
-    border-radius: 14px;
-  }
-
-  .current-over-header {
-    margin-bottom: 18px;
-  }
-
-  .current-over-header h3 {
-    font-size: 20px;
-  }
-
-  .current-over-balls {
-    gap: 12px;
-    padding: 14px;
-  }
-
-  .ball-result {
-    width: 43px;
-    height: 43px;
-    font-size: 14px;
-  }
-
-  .over-legend {
-    gap: 15px;
-  }
-}
-
-@media (max-width: 480px) {
-  .current-over-card,
-  .match-scorecard {
-    padding: 14px;
-  }
-
-  .current-over-header h3 {
-    font-size: 18px;
-  }
-
-  .current-over-header .eyebrow {
-    font-size: 10px;
-    letter-spacing: 1.5px;
-  }
-
-  .over-number {
-    padding: 8px 10px;
-    font-size: 11px;
-  }
-
-  .current-over-balls {
-    gap: 10px;
-    padding: 12px;
-  }
-
-  .ball-result {
-    width: 38px;
-    height: 38px;
-    font-size: 12px;
-  }
-
-  .ball-wicket-mark {
-    width: 17px;
-    height: 17px;
-    top: -6px;
-    right: -6px;
-    font-size: 9px;
-  }
-
-  .over-legend {
-    gap: 12px;
-  }
-
-  .over-legend span {
-    gap: 6px;
-    font-size: 11px;
-  }
-}
-
-/* =========================================================
-   PAGE
-========================================================= */
-
-.scoreboard-page {
-  min-height: 100vh;
-  color: var(--sb-text);
-
-  background:
-    radial-gradient(
-      circle at 8% 5%,
-      rgba(34, 197, 94, 0.08),
-      transparent 28%
-    ),
-    radial-gradient(
-      circle at 92% 12%,
-      rgba(56, 189, 248, 0.07),
-      transparent 25%
-    ),
-    radial-gradient(
-      circle at 50% 100%,
-      rgba(167, 139, 250, 0.05),
-      transparent 30%
-    ),
-    linear-gradient(
-      135deg,
-      #05070b 0%,
-      #080d14 45%,
-      #06090f 100%
-    );
-
-  position: relative;
-  overflow-x: hidden;
-  padding-bottom: 60px;
-
-  font-family:
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
-}
-
-.scoreboard-page::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0.22;
-
-  background-image:
-    linear-gradient(
-      rgba(255, 255, 255, 0.018) 1px,
-      transparent 1px
-    ),
-    linear-gradient(
-      90deg,
-      rgba(255, 255, 255, 0.018) 1px,
-      transparent 1px
-    );
-
-  background-size: 45px 45px;
-
-  mask-image: linear-gradient(
-    to bottom,
-    black,
-    transparent 85%
-  );
-}
-
-/* =========================================================
-   HEADER
-========================================================= */
-
-.scoreboard-header {
-  position: sticky;
-  top: 0;
-  z-index: 50;
-
-  min-height: 82px;
-  padding: 15px clamp(20px, 4vw, 55px);
-
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-
-  background: rgba(6, 9, 14, 0.82);
-  border-bottom: 1px solid var(--sb-border);
-
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
-
-  box-shadow:
-    0 10px 35px rgba(0, 0, 0, 0.2);
-}
-
-.header-left {
-  display: flex;
-  align-items: center;
-  gap: 28px;
-  min-width: 0;
-}
-
-.back-button {
-  height: 42px;
-
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-
-  padding: 0 15px;
-
-  color: #dbe4ef;
-  background: rgba(255, 255, 255, 0.045);
-
-  border: 1px solid var(--sb-border);
-  border-radius: 12px;
-
-  font-size: 13px;
-  font-weight: 700;
-
-  cursor: pointer;
-
-  transition:
-    transform 0.2s ease,
-    background 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.back-button:hover {
-  transform: translateX(-2px);
-
-  background: rgba(255, 255, 255, 0.08);
-  border-color: var(--sb-border-light);
-}
-
-.page-brand {
-  display: flex;
-  align-items: center;
-  gap: 13px;
-}
-
-.brand-icon {
-  width: 46px;
-  height: 46px;
-
-  display: grid;
-  place-items: center;
-
-  border-radius: 14px;
-
-  color: #fff;
-
-  background:
-    linear-gradient(
-      135deg,
-      #22c55e,
-      #15803d
-    );
-
-  box-shadow:
-    0 8px 30px rgba(34, 197, 94, 0.25),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2);
-}
-
-.page-brand h1 {
-  margin: 0;
-
-  font-size: clamp(18px, 2vw, 22px);
-  line-height: 1.15;
-
-  font-weight: 800;
-  letter-spacing: -0.03em;
-}
-
-.page-brand p {
-  margin: 5px 0 0;
-
-  color: var(--sb-muted);
-
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.13em;
-  text-transform: uppercase;
-}
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.role-badge {
-  min-height: 37px;
-
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-
-  padding: 0 13px;
-
-  border-radius: 999px;
-
-  color: #dbeafe;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(56, 189, 248, 0.14),
-      rgba(167, 139, 250, 0.1)
-    );
-
-  border: 1px solid rgba(125, 211, 252, 0.18);
-
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.09em;
-}
-
-/* =========================================================
-   MAIN
-========================================================= */
-
-.scoreboard-content {
-  position: relative;
-  z-index: 2;
-
-  width: min(1280px, calc(100% - 40px));
-
-  margin: 30px auto 0;
-}
-
-/* =========================================================
-   EYEBROW
-========================================================= */
-
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-
-  color: #7dd3fc;
-
-  font-size: 10px;
-  font-weight: 900;
-  letter-spacing: 0.17em;
-  text-transform: uppercase;
-}
-
-/* =========================================================
-   ERROR
-========================================================= */
-
-.error-banner {
-  min-height: 54px;
-
-  display: flex;
-  align-items: center;
-  gap: 12px;
-
-  margin-bottom: 20px;
-  padding: 12px 16px;
-
-  color: #fecaca;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(127, 29, 29, 0.4),
-      rgba(69, 10, 10, 0.55)
-    );
-
-  border: 1px solid rgba(248, 113, 113, 0.2);
-  border-radius: 15px;
-
-  box-shadow:
-    0 15px 35px rgba(127, 29, 29, 0.12);
-}
-
-.error-banner span {
-  flex: 1;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.error-banner button {
-  width: 32px;
-  height: 32px;
-
-  display: grid;
-  place-items: center;
-
-  color: #fecaca;
-  background: rgba(255, 255, 255, 0.06);
-
-  border: 0;
-  border-radius: 9px;
-
-  cursor: pointer;
-}
-
-/* =========================================================
-   MATCH SELECTOR
-========================================================= */
-
-.match-selector-card {
-  position: relative;
-  overflow: hidden;
-
-  padding: 28px;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(18, 25, 37, 0.96),
-      rgba(10, 15, 23, 0.96)
-    );
-
-  border: 1px solid var(--sb-border);
-  border-radius: var(--sb-radius);
-
-  box-shadow: var(--sb-shadow);
-}
-
-.match-selector-card::before {
-  content: "";
-
-  position: absolute;
-  top: -100px;
-  right: -80px;
-
-  width: 260px;
-  height: 260px;
-
-  border-radius: 50%;
-
-  background:
-    radial-gradient(
-      circle,
-      rgba(34, 197, 94, 0.11),
-      transparent 68%
-    );
-
-  pointer-events: none;
-}
-
-.section-heading {
-  position: relative;
-  z-index: 1;
-
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
-}
-
-.section-heading h2 {
-  margin: 7px 0 6px;
-
-  font-size: 25px;
-  line-height: 1.15;
-
-  letter-spacing: -0.04em;
-}
-
-.section-heading p {
-  margin: 0;
-
-  max-width: 600px;
-
-  color: var(--sb-muted);
-
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.live-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-
-  padding: 8px 11px;
-
-  color: #86efac;
-
-  background: var(--sb-green-soft);
-
-  border: 1px solid rgba(34, 197, 94, 0.18);
-  border-radius: 999px;
-
-  font-size: 10px;
-  font-weight: 900;
-  letter-spacing: 0.12em;
-  white-space: nowrap;
-}
-
-.live-indicator span {
-  width: 7px;
-  height: 7px;
-
-  border-radius: 50%;
-
-  background: var(--sb-green);
-
-  box-shadow:
-    0 0 0 4px rgba(34, 197, 94, 0.08),
-    0 0 16px rgba(34, 197, 94, 0.7);
-
-  animation: livePulse 1.8s infinite;
-}
-
-@keyframes livePulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-
-  50% {
-    opacity: 0.55;
-    transform: scale(0.8);
-  }
-}
-
-.match-select-wrapper {
-  position: relative;
-  margin-top: 24px;
-}
-
-.match-select-wrapper select {
-  width: 100%;
-  height: 56px;
-
-  appearance: none;
-  -webkit-appearance: none;
-
-  padding: 0 52px 0 17px;
-
-  color: #f8fafc;
-  background:
-    linear-gradient(
-      135deg,
-      rgba(255, 255, 255, 0.065),
-      rgba(255, 255, 255, 0.025)
-    );
-
-  border: 1px solid var(--sb-border-light);
-  border-radius: 14px;
-
-  outline: none;
-
-  font-size: 14px;
-  font-weight: 700;
-
-  cursor: pointer;
-
-  transition:
-    border-color 0.2s ease,
-    box-shadow 0.2s ease,
-    background 0.2s ease;
-}
-
-.match-select-wrapper select:hover {
-  background: rgba(255, 255, 255, 0.07);
-}
-
-.match-select-wrapper select:focus {
-  border-color: rgba(34, 197, 94, 0.55);
-
-  box-shadow:
-    0 0 0 4px rgba(34, 197, 94, 0.08);
-}
-
-.match-select-wrapper select option {
-  color: #111827;
-  background: #fff;
-}
-
-.match-select-wrapper > svg {
-  position: absolute;
-
-  right: 17px;
-  top: 50%;
-
-  transform: translateY(-50%);
-
-  color: #9ca3af;
-
-  pointer-events: none;
-}
-
-/* =========================================================
-   EMPTY STATE
-========================================================= */
-
-.empty-scoreboard-card {
-  margin-top: 22px;
-  padding: 70px 30px;
-
-  text-align: center;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(17, 24, 36, 0.94),
-      rgba(9, 13, 21, 0.94)
-    );
-
-  border: 1px solid var(--sb-border);
-  border-radius: var(--sb-radius);
-
-  box-shadow: var(--sb-shadow);
-}
-
-.empty-icon {
-  width: 78px;
-  height: 78px;
-
-  margin: 0 auto 20px;
-
-  display: grid;
-  place-items: center;
-
-  color: #67e8f9;
-
-  background:
-    radial-gradient(
-      circle,
-      rgba(34, 211, 238, 0.12),
-      rgba(34, 211, 238, 0.025)
-    );
-
-  border: 1px solid rgba(34, 211, 238, 0.14);
-  border-radius: 24px;
-}
-
-.empty-scoreboard-card h2 {
-  margin: 0 0 8px;
-
-  font-size: 21px;
-  letter-spacing: -0.025em;
-}
-
-.empty-scoreboard-card p {
-  margin: 0;
-
-  color: var(--sb-muted);
-  font-size: 13px;
-}
-
-/* =========================================================
-   START MATCH
-========================================================= */
-
-.start-match-card {
-  position: relative;
-
-  margin-top: 22px;
-  padding: 25px;
-
-  display: flex;
-  align-items: center;
-  gap: 20px;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(15, 30, 23, 0.96),
-      rgba(10, 18, 20, 0.96)
-    );
-
-  border: 1px solid rgba(34, 197, 94, 0.16);
-  border-radius: var(--sb-radius);
-
-  box-shadow: var(--sb-shadow);
-}
-
-.start-match-icon {
-  width: 62px;
-  height: 62px;
-
-  flex: 0 0 62px;
-
-  display: grid;
-  place-items: center;
-
-  color: #86efac;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(34, 197, 94, 0.2),
-      rgba(22, 163, 74, 0.07)
-    );
-
-  border: 1px solid rgba(34, 197, 94, 0.18);
-  border-radius: 18px;
-}
-
-.start-match-content {
-  flex: 1;
-}
-
-.start-match-content h2 {
-  margin: 6px 0 5px;
-
-  font-size: 21px;
-  letter-spacing: -0.03em;
-}
-
-.start-match-content h2 span {
-  color: var(--sb-muted);
-  font-weight: 500;
-}
-
-.start-match-content p {
-  margin: 0;
-
-  color: var(--sb-muted);
-  font-size: 13px;
-}
-
-/* =========================================================
-   BUTTONS
-========================================================= */
-
-.primary-action-button,
-.secondary-action-button,
-.complete-button,
-.undo-button,
-.record-exception-button,
-.new-bowler-form button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-
-  border: 0;
-
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 800;
-
-  cursor: pointer;
-
-  transition:
-    transform 0.2s ease,
-    box-shadow 0.2s ease,
-    background 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.primary-action-button {
-  min-height: 46px;
-  padding: 0 18px;
-
-  color: #04110a;
-
-  background:
-    linear-gradient(
-      135deg,
-      #4ade80,
-      #16a34a
-    );
-
-  border-radius: 12px;
-
-  box-shadow:
-    0 10px 30px rgba(34, 197, 94, 0.18);
-}
-
-.primary-action-button:hover {
-  transform: translateY(-2px);
-
-  box-shadow:
-    0 15px 35px rgba(34, 197, 94, 0.28);
-}
-
-.secondary-action-button {
-  min-height: 43px;
-  padding: 0 15px;
-
-  color: #dbeafe;
-
-  background: rgba(255, 255, 255, 0.055);
-
-  border: 1px solid var(--sb-border-light);
-  border-radius: 11px;
-}
-
-.secondary-action-button:hover {
-  transform: translateY(-1px);
-  background: rgba(255, 255, 255, 0.09);
-}
-
-.complete-button {
-  min-height: 43px;
-  padding: 0 17px;
-
-  color: #fff;
-
-  background:
-    linear-gradient(
-      135deg,
-      #ef4444,
-      #b91c1c
-    );
-
-  border-radius: 11px;
-
-  box-shadow:
-    0 10px 25px rgba(239, 68, 68, 0.14);
-}
-
-.complete-button:hover {
-  transform: translateY(-1px);
-
-  box-shadow:
-    0 15px 30px rgba(239, 68, 68, 0.22);
-}
-
-button:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-  transform: none !important;
-}
-
-/* =========================================================
-   COMPLETED RESULT BANNER
-========================================================= */
-
-.completed-result-banner {
-  margin-top: 22px;
-  padding: 20px 22px;
-
-  display: flex;
-  align-items: center;
-  gap: 16px;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(34, 197, 94, 0.13),
-      rgba(15, 21, 31, 0.96)
-    );
-
-  border: 1px solid rgba(34, 197, 94, 0.24);
-  border-radius: var(--sb-radius);
-
-  box-shadow: var(--sb-shadow);
-}
-
-.completed-result-icon {
-  width: 54px;
-  height: 54px;
-  flex-shrink: 0;
-
-  display: grid;
-  place-items: center;
-
-  color: #4ade80;
-
-  background: rgba(34, 197, 94, 0.13);
-  border: 1px solid rgba(34, 197, 94, 0.22);
-  border-radius: 16px;
-}
-
-.completed-result-content {
-  flex: 1;
-  min-width: 0;
-}
-
-.completed-result-label {
-  display: block;
-  margin-bottom: 5px;
-
-  color: #4ade80;
-  font-size: 10px;
-  font-weight: 900;
-  letter-spacing: 0.16em;
-}
-
-.completed-result-content h2 {
-  margin: 0;
-  color: #f8fafc;
-  font-size: 23px;
-  font-weight: 900;
-  letter-spacing: -0.03em;
-}
-
-.completed-result-content p {
-  margin: 5px 0 0;
-  color: var(--sb-muted);
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.final-score-card {
-  margin-top: 16px;
-  padding: 24px;
-
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  gap: 24px;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(20, 27, 39, 0.96),
-      rgba(10, 15, 23, 0.96)
-    );
-
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: var(--sb-radius);
-  box-shadow: var(--sb-shadow);
-}
-
-.final-score-team {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.final-score-team:first-child {
-  text-align: left;
-}
-
-.final-score-team:last-child {
-  text-align: right;
-}
-
-.final-score-team span {
-  color: var(--sb-muted);
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.final-score-team strong {
-  color: #f8fafc;
-  font-size: 38px;
-  font-weight: 900;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.final-score-vs {
-  color: #657184;
-  font-size: 11px;
-  font-weight: 900;
-  letter-spacing: 0.12em;
-}
-
-.bowler-final-overs {
-  margin-top: 10px;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.bowler-final-overs strong {
-  color: #f8fafc;
-  font-size: 18px;
-  font-weight: 900;
-  font-variant-numeric: tabular-nums;
-}
-
-.bowler-final-overs span {
-  color: #7e8999;
-  font-size: 10px;
-  font-weight: 800;
-  text-transform: uppercase;
-}
-
-.selection-required-message {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 14px;
-  padding: 14px 16px;
-  border-radius: 14px;
-  color: #cbd5e1;
-  background: rgba(56, 189, 248, 0.07);
-  border: 1px solid rgba(56, 189, 248, 0.15);
-}
-
-.selection-required-message svg {
-  flex-shrink: 0;
-  color: #38bdf8;
-}
-
-.selection-required-message div {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.selection-required-message strong {
-  color: #f8fafc;
-  font-size: 13px;
-}
-
-.selection-required-message span {
-  color: #8290a2;
-  font-size: 12px;
-}
-
-/* =========================================================
-   COMPLETED MATCH
-========================================================= */
-
-.completed-match-card {
-  margin-top: 22px;
-  padding: 27px;
-
-  display: flex;
-  align-items: center;
-  gap: 20px;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(35, 29, 10, 0.94),
-      rgba(20, 17, 10, 0.96)
-    );
-
-  border: 1px solid rgba(250, 204, 21, 0.17);
-  border-radius: var(--sb-radius);
-
-  box-shadow: var(--sb-shadow);
-}
-
-.completed-icon {
-  width: 62px;
-  height: 62px;
-
-  display: grid;
-  place-items: center;
-
-  color: #fde68a;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(250, 204, 21, 0.16),
-      rgba(180, 83, 9, 0.08)
-    );
-
-  border: 1px solid rgba(250, 204, 21, 0.17);
-  border-radius: 18px;
-}
-
-.completed-match-card > div:nth-child(2) {
-  flex: 1;
-}
-
-.completed-match-card h2 {
-  margin: 5px 0;
-
-  font-size: 21px;
-  letter-spacing: -0.03em;
-}
-
-.completed-match-card h2 span {
-  color: var(--sb-muted);
-  font-weight: 500;
-}
-
-.completed-match-card p {
-  margin: 0;
-
-  color: var(--sb-muted);
-  font-size: 13px;
-}
-
-/* =========================================================
-   SCORE HERO
-========================================================= */
-
-.score-hero {
-  position: relative;
-  overflow: hidden;
-
-  margin-top: 22px;
-  padding: 30px;
-
-  background:
-    radial-gradient(
-      circle at 80% 15%,
-      rgba(34, 197, 94, 0.12),
-      transparent 32%
-    ),
-    linear-gradient(
-      145deg,
-      #111b19,
-      #0a1215 60%,
-      #081014
-    );
-
-  border: 1px solid rgba(34, 197, 94, 0.17);
-  border-radius: 26px;
-
-  box-shadow:
-    0 30px 80px rgba(0, 0, 0, 0.38),
-    inset 0 1px 0 rgba(255, 255, 255, 0.035);
-}
-
-.score-hero::after {
-  content: "";
-
-  position: absolute;
-  width: 320px;
-  height: 320px;
-
-  right: -150px;
-  bottom: -190px;
-
-  border-radius: 50%;
-
-  border: 1px solid rgba(34, 197, 94, 0.1);
-
-  box-shadow:
-    0 0 0 30px rgba(34, 197, 94, 0.018),
-    0 0 0 60px rgba(34, 197, 94, 0.012);
-
-  pointer-events: none;
-}
-
-.score-hero-top {
-  position: relative;
-  z-index: 1;
-
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 25px;
-}
-
-.score-hero-top .eyebrow {
-  color: #86efac;
-}
-
-.score-hero h2 {
-  margin: 8px 0 0;
-
-  font-size: clamp(58px, 8vw, 92px);
-
-  line-height: 0.92;
-
-  letter-spacing: -0.075em;
-  font-weight: 900;
-
-  font-variant-numeric: tabular-nums;
-
-  text-shadow:
-    0 8px 30px rgba(0, 0, 0, 0.25);
-}
-
-.score-hero h2 span {
-  margin: 0 6px;
-
-  color: rgba(255, 255, 255, 0.25);
-  font-weight: 500;
-}
-
-.score-hero-top p {
-  margin: 13px 0 0;
-
-  color: #9ca3af;
-
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.target-box {
-  min-width: 135px;
-
-  padding: 16px 18px;
-
-  text-align: right;
-
-  background: rgba(255, 255, 255, 0.045);
-
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 16px;
-}
-
-.target-box span {
-  display: block;
-
-  color: #7c8797;
-
-  font-size: 9px;
-  font-weight: 900;
-  letter-spacing: 0.17em;
-}
-
-.target-box strong {
-  display: block;
-
-  margin-top: 5px;
-
-  color: #f8fafc;
-
-  font-size: 27px;
-  line-height: 1;
-
-  font-variant-numeric: tabular-nums;
-}
-
-.score-meta {
-  position: relative;
-  z-index: 2;
-
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-
-  margin-top: 30px;
-}
-
-.score-meta div {
-  min-height: 36px;
-
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-
-  padding: 0 12px;
-
-  color: #aeb9c7;
-
-  background: rgba(255, 255, 255, 0.04);
-
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 10px;
-
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.score-meta svg {
-  color: #67e8f9;
-}
-
-/* =========================================================
-   LAST ACTION
-========================================================= */
-
-.last-action {
-  margin-top: 15px;
-  padding: 13px 16px;
-
-  display: flex;
-  align-items: center;
-  gap: 10px;
-
-  color: #bbf7d0;
-
-  background:
-    linear-gradient(
-      90deg,
-      rgba(34, 197, 94, 0.11),
-      rgba(34, 197, 94, 0.025)
-    );
-
-  border: 1px solid rgba(34, 197, 94, 0.12);
-  border-radius: 13px;
-
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.last-action svg {
-  color: #4ade80;
-}
-
-/* =========================================================
-   NEW BOWLER
-========================================================= */
-
-.new-bowler-card {
-  margin-top: 18px;
-  padding: 20px;
-
-  display: flex;
-  align-items: center;
-  gap: 17px;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(56, 189, 248, 0.075),
-      rgba(14, 23, 38, 0.92)
-    );
-
-  border: 1px solid rgba(56, 189, 248, 0.13);
-  border-radius: 18px;
-
-  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.2);
-}
-
-.new-bowler-icon {
-  width: 50px;
-  height: 50px;
-
-  flex: 0 0 50px;
-
-  display: grid;
-  place-items: center;
-
-  color: #7dd3fc;
-
-  background: rgba(56, 189, 248, 0.09);
-
-  border: 1px solid rgba(56, 189, 248, 0.14);
-  border-radius: 14px;
-}
-
-.new-bowler-text {
-  flex: 1;
-}
-
-.new-bowler-text h3 {
-  margin: 4px 0;
-
-  font-size: 17px;
-}
-
-.new-bowler-text p {
-  margin: 0;
-
-  color: var(--sb-muted);
-  font-size: 12px;
-}
-
-.new-bowler-form {
-  display: flex;
-  gap: 9px;
-}
-
-.new-bowler-form input,
-.new-bowler-form select {
-  width: 220px;
-}
-
-/* =========================================================
-   INPUTS
-========================================================= */
-
-.scoreboard-page input,
-.scoreboard-page select {
-  box-sizing: border-box;
-
-  color: #f8fafc;
-
-  background:
-    rgba(255, 255, 255, 0.045);
-
-  border: 1px solid rgba(255, 255, 255, 0.1);
-
-  outline: none;
-
-  font-family: inherit;
-
-  transition:
-    border-color 0.2s ease,
-    box-shadow 0.2s ease,
-    background 0.2s ease;
-}
-
-.scoreboard-page input:focus,
-.scoreboard-page select:focus {
-  border-color: rgba(56, 189, 248, 0.45);
-
-  background: rgba(255, 255, 255, 0.065);
-
-  box-shadow:
-    0 0 0 4px rgba(56, 189, 248, 0.07);
-}
-
-.scoreboard-page input::placeholder {
-  color: #667386;
-}
-
-/* =========================================================
-   PLAYERS
-========================================================= */
-
-.players-grid {
-  margin-top: 18px;
-
-  display: grid;
-  grid-template-columns:
-    minmax(0, 1fr)
-    minmax(0, 1fr)
-    minmax(0, 1fr);
-
-  gap: 15px;
-}
-
-.player-card {
-  position: relative;
-  overflow: hidden;
-
-  min-height: 205px;
-
-  padding: 20px;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(17, 24, 36, 0.94),
-      rgba(9, 14, 22, 0.94)
-    );
-
-  border: 1px solid var(--sb-border);
-  border-radius: 19px;
-
-  box-shadow:
-    0 18px 45px rgba(0, 0, 0, 0.22);
-
-  transition:
-    transform 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.player-card:hover {
-  transform: translateY(-2px);
-  border-color: rgba(255, 255, 255, 0.13);
-}
-
-.striker-card {
-  border-color: rgba(34, 197, 94, 0.18);
-
-  background:
-    radial-gradient(
-      circle at 100% 0%,
-      rgba(34, 197, 94, 0.1),
-      transparent 38%
-    ),
-    linear-gradient(
-      145deg,
-      rgba(17, 28, 23, 0.95),
-      rgba(9, 15, 19, 0.95)
-    );
-}
-
-.bowler-card {
-  background:
-    radial-gradient(
-      circle at 100% 0%,
-      rgba(56, 189, 248, 0.07),
-      transparent 40%
-    ),
-    linear-gradient(
-      145deg,
-      rgba(17, 24, 36, 0.94),
-      rgba(9, 14, 22, 0.94)
-    );
-}
-
-.player-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.player-role {
-  color: #718096;
-
-  font-size: 9px;
-  font-weight: 900;
-  letter-spacing: 0.17em;
-}
-
-.batting-dot {
-  width: 8px;
-  height: 8px;
-
-  border-radius: 50%;
-
-  background: var(--sb-green);
-
-  box-shadow:
-    0 0 0 5px rgba(34, 197, 94, 0.07),
-    0 0 14px rgba(34, 197, 94, 0.6);
-}
-
-.player-name {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-
-  margin-top: 20px;
-}
-
-.player-name svg {
-  flex: 0 0 auto;
-  color: #7dd3fc;
-}
-
-.player-name input,
-.player-name select {
-  min-width: 0;
-  width: 100%;
-
-  height: 39px;
-
-  padding: 0 11px;
-
-  border-radius: 10px;
-
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.player-stat {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-
-  margin-top: 19px;
-}
-
-.player-stat strong {
-  font-size: 35px;
-  line-height: 1;
-
-  letter-spacing: -0.05em;
-  font-variant-numeric: tabular-nums;
-}
-
-.player-stat span {
-  color: #7f8a9a;
-
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.player-mini-stats {
-  display: flex;
-  gap: 8px;
-
-  margin-top: 17px;
-}
-
-.player-mini-stats span {
-  padding: 7px 10px;
-
-  color: #8f9aaa;
-
-  background: rgba(255, 255, 255, 0.035);
-
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 8px;
-
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.player-mini-stats strong {
-  margin-left: 4px;
-  color: #f8fafc;
-}
-
-.bowler-stat-line {
-  margin-top: 25px;
-
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-
-  flex-wrap: wrap;
-}
-
-.bowler-stat-line strong {
-  color: #f8fafc;
-
-  font-size: 32px;
-  line-height: 1;
-
-  font-variant-numeric: tabular-nums;
-}
-
-.bowler-stat-line span {
-  color: #7e8999;
-
-  margin-right: 10px;
-
-  font-size: 11px;
-  font-weight: 700;
-}
-
-/* =========================================================
-   CURRENT OVER
-========================================================= */
-
-.current-over-card {
-  margin-top: 18px;
-  padding: 22px;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(17, 24, 36, 0.96),
-      rgba(9, 14, 22, 0.96)
-    );
-
-  border: 1px solid var(--sb-border);
-  border-radius: 20px;
-
-  box-shadow: var(--sb-shadow);
-}
-
-.current-over-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.current-over-header h3 {
-  margin: 5px 0 0;
-
-  font-size: 18px;
-  letter-spacing: -0.025em;
-}
-
-.over-number {
-  padding: 8px 11px;
-
-  color: #c4b5fd;
-
-  background: var(--sb-purple-soft);
-
-  border: 1px solid rgba(167, 139, 250, 0.15);
-  border-radius: 9px;
-
-  font-size: 10px;
-  font-weight: 900;
-  letter-spacing: 0.06em;
-}
-
-.current-over-balls {
-  min-height: 72px;
-
-  margin-top: 20px;
-
-  display: flex;
-  align-items: center;
-  gap: 10px;
-
-  overflow-x: auto;
-  padding-bottom: 4px;
-}
-
-.current-over-balls::-webkit-scrollbar {
-  height: 4px;
-}
-
-.current-over-balls::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 99px;
-}
-
-.empty-over {
-  width: 100%;
-
-  display: grid;
-  place-items: center;
-
-  min-height: 62px;
-
-  color: #677386;
-
-  background: rgba(255, 255, 255, 0.025);
-
-  border: 1px dashed rgba(255, 255, 255, 0.09);
-  border-radius: 13px;
-
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.ball-result {
-  position: relative;
-
-  width: 54px;
-  height: 54px;
-
-  flex: 0 0 54px;
-
-  display: grid;
-  place-items: center;
-
-  color: #d9e2ed;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(255, 255, 255, 0.07),
-      rgba(255, 255, 255, 0.025)
-    );
-
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 50%;
-
-  font-size: 12px;
-
-  box-shadow:
-    0 7px 18px rgba(0, 0, 0, 0.2);
-}
-
-.ball-result strong {
-  font-weight: 900;
-  white-space: nowrap;
-}
-
-.ball-extra {
-  color: #fde68a;
-
-  background:
-    radial-gradient(
-      circle,
-      rgba(250, 204, 21, 0.13),
-      rgba(250, 204, 21, 0.025)
-    );
-
-  border-color: rgba(250, 204, 21, 0.23);
-}
-
-.ball-wicket {
-  color: #fecaca;
-
-  background:
-    radial-gradient(
-      circle,
-      rgba(239, 68, 68, 0.17),
-      rgba(127, 29, 29, 0.035)
-    );
-
-  border-color: rgba(239, 68, 68, 0.3);
-
-  box-shadow:
-    0 8px 24px rgba(239, 68, 68, 0.12);
-}
-
-.ball-wicket-mark {
-  position: absolute;
-
-  right: -2px;
-  top: -3px;
-
-  width: 17px;
-  height: 17px;
-
-  display: grid;
-  place-items: center;
-
-  color: white;
-
-  background: #dc2626;
-
-  border: 2px solid #0d131c;
-  border-radius: 50%;
-
-  font-size: 7px;
-  font-weight: 900;
-}
-
-.over-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 17px;
-
-  margin-top: 16px;
-}
-
-.over-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-
-  color: #768294;
-
-  font-size: 9px;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-}
-
-.legend-dot {
-  width: 6px;
-  height: 6px;
-
-  display: inline-block;
-
-  border-radius: 50%;
-}
-
-.legend-dot.legal {
-  background: #64748b;
-}
-
-.legend-dot.extra {
-  background: #facc15;
-}
-
-.legend-dot.wicket {
-  background: #ef4444;
-}
-
-/* =========================================================
-   SCORING CARD
-========================================================= */
-
-.scoring-card {
-  margin-top: 18px;
-  padding: 25px;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(18, 26, 38, 0.97),
-      rgba(9, 14, 22, 0.97)
-    );
-
-  border: 1px solid rgba(56, 189, 248, 0.1);
-  border-radius: 22px;
-
-  box-shadow: var(--sb-shadow);
-}
-
-.scoring-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 15px;
-}
-
-.scoring-header h3 {
-  margin: 5px 0 0;
-
-  font-size: 19px;
-  letter-spacing: -0.025em;
-}
-
-.selected-run {
-  padding: 8px 12px;
-
-  color: #94a3b8;
-
-  background: rgba(255, 255, 255, 0.045);
-
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-
-  font-size: 10px;
-  font-weight: 800;
-}
-
-.selected-run strong {
-  margin-left: 5px;
-
-  color: #f8fafc;
-
-  font-size: 15px;
-}
-
-/* =========================================================
-   RUN BUTTONS
-========================================================= */
-
-.run-buttons {
-  display: grid;
-
-  grid-template-columns:
-    repeat(6, minmax(0, 1fr));
-
-  gap: 10px;
-
-  margin-top: 23px;
-}
-
-.run-button {
-  height: 64px;
-
-  display: grid;
-  place-items: center;
-
-  color: #f8fafc;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(255, 255, 255, 0.075),
-      rgba(255, 255, 255, 0.025)
-    );
-
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 14px;
-
-  font-family: inherit;
-
-  font-size: 20px;
-  font-weight: 900;
-
-  cursor: pointer;
-
-  box-shadow:
-    0 8px 20px rgba(0, 0, 0, 0.17);
-
-  transition:
-    transform 0.16s ease,
-    background 0.16s ease,
-    border-color 0.16s ease,
-    box-shadow 0.16s ease;
-}
-
-.run-button:hover {
-  transform: translateY(-3px);
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(255, 255, 255, 0.12),
-      rgba(255, 255, 255, 0.045)
-    );
-
-  border-color: rgba(255, 255, 255, 0.17);
-
-  box-shadow:
-    0 13px 28px rgba(0, 0, 0, 0.25);
-}
-
-.run-button:active {
-  transform: translateY(1px) scale(0.98);
-}
-
-.run-button.dot {
-  color: #94a3b8;
-}
-
-.run-button.four {
-  color: #67e8f9;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(34, 211, 238, 0.11),
-      rgba(34, 211, 238, 0.025)
-    );
-
-  border-color: rgba(34, 211, 238, 0.18);
-}
-
-.run-button.six {
-  color: #c4b5fd;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(167, 139, 250, 0.13),
-      rgba(167, 139, 250, 0.025)
-    );
-
-  border-color: rgba(167, 139, 250, 0.2);
-}
-
-/* =========================================================
-   SPECIAL BUTTONS
-========================================================= */
-
-.special-buttons {
-  display: grid;
-
-  grid-template-columns:
-    repeat(3, minmax(0, 1fr));
-
-  gap: 10px;
-
-  margin-top: 12px;
-}
-
-.special-button {
-  min-height: 53px;
-
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-
-  border-radius: 13px;
-
-  font-family: inherit;
-
-  font-size: 11px;
-  font-weight: 900;
-  letter-spacing: 0.08em;
-
-  cursor: pointer;
-
-  transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease;
-}
-
-.special-button:hover {
-  transform: translateY(-2px);
-}
-
-.special-button.wide {
-  color: #fde68a;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(250, 204, 21, 0.13),
-      rgba(250, 204, 21, 0.035)
-    );
-
-  border: 1px solid rgba(250, 204, 21, 0.18);
-}
-
-.special-button.no-ball {
-  color: #93c5fd;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(59, 130, 246, 0.13),
-      rgba(59, 130, 246, 0.035)
-    );
-
-  border: 1px solid rgba(59, 130, 246, 0.18);
-}
-
-.special-button.wicket {
-  color: #fecaca;
-
-  background:
-    linear-gradient(
-      135deg,
-      rgba(239, 68, 68, 0.16),
-      rgba(127, 29, 29, 0.05)
-    );
-
-  border: 1px solid rgba(239, 68, 68, 0.2);
-
-  box-shadow:
-    0 8px 24px rgba(239, 68, 68, 0.08);
-}
-
-/* =========================================================
-   MANUAL EXCEPTION
-========================================================= */
-
-.manual-exception-wrapper {
-  margin-top: 20px;
-
-  border: 1px solid rgba(167, 139, 250, 0.12);
-  border-radius: 16px;
-
-  background:
-    rgba(167, 139, 250, 0.025);
-
-  overflow: hidden;
-}
-
-.manual-exception-toggle {
-  width: 100%;
-  min-height: 55px;
-
-  display: flex;
-  align-items: center;
-  gap: 10px;
-
-  padding: 0 16px;
-
-  color: #c4b5fd;
-
-  background: transparent;
-
-  border: 0;
-
-  font-family: inherit;
-
-  font-size: 12px;
-  font-weight: 800;
-
-  text-align: left;
-
-  cursor: pointer;
-}
-
-.manual-exception-toggle svg:first-child {
-  color: #a78bfa;
-}
-
-.manual-exception-toggle svg:last-child {
-  margin-left: auto;
-
-  transition: transform 0.25s ease;
-}
-
-.manual-exception-toggle .rotate {
-  transform: rotate(180deg);
-}
-
-.manual-exception-toggle:hover {
-  background: rgba(167, 139, 250, 0.045);
-}
-
-.manual-exception-panel {
-  padding: 22px;
-
-  border-top: 1px solid rgba(167, 139, 250, 0.1);
-
-  background:
-    linear-gradient(
-      180deg,
-      rgba(15, 19, 29, 0.9),
-      rgba(10, 14, 21, 0.96)
-    );
-}
-
-.exception-header h4 {
-  margin: 6px 0 5px;
-
-  font-size: 18px;
-  letter-spacing: -0.025em;
-}
-
-.exception-header p {
-  margin: 0;
-
-  color: var(--sb-muted);
-
-  font-size: 12px;
-}
-
-.exception-section {
-  margin-top: 22px;
-}
-
-.exception-section > label {
-  display: block;
-
-  margin-bottom: 10px;
-
-  color: #738093;
-
-  font-size: 9px;
-  font-weight: 900;
-  letter-spacing: 0.15em;
-}
-
-.exception-quick-grid {
-  display: grid;
-
-  grid-template-columns:
-    repeat(5, minmax(0, 1fr));
-
-  gap: 9px;
-}
-
-.quick-exception {
-  min-height: 46px;
-
-  color: #d8e1ed;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(255, 255, 255, 0.06),
-      rgba(255, 255, 255, 0.025)
-    );
-
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 11px;
-
-  font-family: inherit;
-
-  font-size: 11px;
-  font-weight: 900;
-
-  cursor: pointer;
-
-  transition:
-    transform 0.16s ease,
-    border-color 0.16s ease,
-    background 0.16s ease;
-}
-
-.quick-exception:hover {
-  transform: translateY(-2px);
-
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.15);
-}
-
-.quick-exception.danger {
-  color: #fecaca;
-
-  background:
-    rgba(239, 68, 68, 0.075);
-
-  border-color:
-    rgba(239, 68, 68, 0.16);
-}
-
-.quick-exception.runout {
-  color: #fde68a;
-
-  background:
-    rgba(250, 204, 21, 0.055);
-
-  border-color:
-    rgba(250, 204, 21, 0.13);
-}
-
-/* =========================================================
-   EXCEPTION FORM
-========================================================= */
-
-.exception-input-grid {
-  display: grid;
-
-  grid-template-columns:
-    1fr 1fr;
-
-  gap: 12px;
-}
-
-.exception-field {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-
-  margin-top: 13px;
-}
-
-.exception-input-grid .exception-field {
-  margin-top: 0;
-}
-
-.exception-field > span {
-  color: #8792a3;
-
-  font-size: 10px;
-  font-weight: 800;
-}
-
-.exception-field input,
-.exception-field select {
-  width: 100%;
-  min-height: 44px;
-
-  padding: 0 12px;
-
-  border-radius: 10px;
-
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.exception-field select {
-  appearance: auto;
-}
-
-.exception-checkbox {
-  margin-top: 15px;
-
-  display: flex;
-  align-items: center;
-  gap: 9px;
-
-  color: #aeb8c6;
-
-  font-size: 11px;
-  font-weight: 700;
-
-  cursor: pointer;
-}
-
-.exception-checkbox input {
-  width: 16px;
-  height: 16px;
-
-  accent-color: #22c55e;
-
-  cursor: pointer;
-}
-
-.wicket-type-field {
-  max-width: 50%;
-}
-
-.exception-preview {
-  margin-top: 20px;
-  padding: 15px;
-
-  display: grid;
-
-  grid-template-columns:
-    1.4fr
-    repeat(3, 1fr);
-
-  gap: 8px;
-
-  background:
-    rgba(255, 255, 255, 0.03);
-
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 13px;
-}
-
-.exception-preview > div {
-  min-width: 0;
-
-  padding: 10px;
-
-  background: rgba(255, 255, 255, 0.025);
-
-  border-radius: 9px;
-}
-
-.exception-preview span {
-  display: block;
-
-  color: #687487;
-
-  font-size: 8px;
-  font-weight: 900;
-  letter-spacing: 0.1em;
-}
-
-.exception-preview strong {
-  display: block;
-
-  margin-top: 5px;
-
-  color: #f8fafc;
-
-  font-size: 14px;
-  font-weight: 900;
-
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.record-exception-button {
-  width: 100%;
-  min-height: 48px;
-
-  margin-top: 12px;
-
-  color: #fff;
-
-  background:
-    linear-gradient(
-      135deg,
-      #7c3aed,
-      #5b21b6
-    );
-
-  border-radius: 11px;
-
-  box-shadow:
-    0 10px 28px rgba(124, 58, 237, 0.16);
-}
-
-.record-exception-button:hover {
-  transform: translateY(-2px);
-
-  box-shadow:
-    0 15px 34px rgba(124, 58, 237, 0.24);
-}
-
-/* =========================================================
-   HISTORY
-========================================================= */
-
-.history-card {
-  margin-top: 18px;
-  padding: 22px;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(17, 24, 36, 0.95),
-      rgba(9, 14, 22, 0.95)
-    );
-
-  border: 1px solid var(--sb-border);
-  border-radius: 20px;
-
-  box-shadow: var(--sb-shadow);
-}
-
-.history-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.history-header h3 {
-  margin: 5px 0 0;
-
-  font-size: 18px;
-}
-
-.history-header > svg {
-  color: #64748b;
-}
-
-.empty-history {
-  margin-top: 18px;
-  padding: 25px;
-
-  text-align: center;
-
-  color: #677386;
-
-  background: rgba(255, 255, 255, 0.025);
-
-  border: 1px dashed rgba(255, 255, 255, 0.08);
-  border-radius: 12px;
-
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.history-list {
-  margin-top: 17px;
-
-  display: flex;
-  flex-direction: column;
-
-  gap: 7px;
-}
-
-.history-row {
-  min-height: 54px;
-
-  display: flex;
-  align-items: center;
-  gap: 13px;
-
-  padding: 7px 10px;
-
-  background:
-    rgba(255, 255, 255, 0.028);
-
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  border-radius: 11px;
-}
-
-.history-row:hover {
-  background: rgba(255, 255, 255, 0.045);
-}
-
-.history-ball {
-  width: 39px;
-  height: 39px;
-
-  flex: 0 0 39px;
-
-  display: grid;
-  place-items: center;
-
-  color: #f8fafc;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(56, 189, 248, 0.12),
-      rgba(56, 189, 248, 0.025)
-    );
-
-  border: 1px solid rgba(56, 189, 248, 0.12);
-  border-radius: 10px;
-
-  font-size: 10px;
-  font-weight: 900;
-}
-
-.history-info {
-  min-width: 0;
-
-  flex: 1;
-
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.history-info strong {
-  color: #dbe4ee;
-
-  font-size: 12px;
-
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.history-info span {
-  color: #657183;
-
-  font-size: 9px;
-  font-weight: 700;
-}
-
-.history-runs {
-  color: #86efac;
-
-  font-size: 12px;
-  font-weight: 900;
-}
-
-.undo-button {
-  width: 100%;
-  min-height: 43px;
-
-  margin-top: 13px;
-
-  color: #fbbf24;
-
-  background:
-    rgba(245, 158, 11, 0.07);
-
-  border: 1px solid rgba(245, 158, 11, 0.13);
-  border-radius: 10px;
-}
-
-.undo-button:hover {
-  transform: translateY(-1px);
-
-  background:
-    rgba(245, 158, 11, 0.11);
-}
-
-/* =========================================================
-   MATCH CONTROLS
-========================================================= */
-
-.match-controls-card {
-  margin-top: 18px;
-  padding: 17px;
-
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-
-  background:
-    rgba(11, 16, 24, 0.9);
-
-  border: 1px solid var(--sb-border);
-  border-radius: 18px;
-
-  box-shadow:
-    0 18px 45px rgba(0, 0, 0, 0.2);
-}
-
-/* =========================================================
-   LOADING
-========================================================= */
-
-.loading-overlay {
-  position: fixed;
-  inset: 0;
-
-  z-index: 100;
-
-  display: grid;
-  place-items: center;
-
-  padding: 20px;
-
-  background:
-    rgba(3, 6, 10, 0.66);
-
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-}
-
-.loading-card {
-  min-width: 220px;
-
-  padding: 25px;
-
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-
-  gap: 8px;
-
-  text-align: center;
-
-  background:
-    linear-gradient(
-      145deg,
-      rgba(20, 27, 39, 0.97),
-      rgba(9, 14, 22, 0.98)
-    );
-
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 18px;
-
-  box-shadow:
-    0 30px 80px rgba(0, 0, 0, 0.5);
-}
-
-.loading-spinner {
-  width: 38px;
-  height: 38px;
-
-  margin-bottom: 5px;
-
-  border-radius: 50%;
-
-  border:
-    3px solid rgba(255, 255, 255, 0.09);
-
-  border-top-color: #22c55e;
-
-  animation:
-    spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.loading-card strong {
-  color: #f8fafc;
-
-  font-size: 13px;
-}
-
-.loading-card span {
-  color: #697587;
-
-  font-size: 10px;
-  font-weight: 700;
-}
-
-/* =========================================================
-   SCROLLBAR
-========================================================= */
-
-.scoreboard-page::-webkit-scrollbar {
-  width: 9px;
-}
-
-.scoreboard-page::-webkit-scrollbar-track {
-  background: #06090e;
-}
-
-.scoreboard-page::-webkit-scrollbar-thumb {
-  background:
-    linear-gradient(
-      #263242,
-      #151e2b
-    );
-
-  border-radius: 20px;
-
-  border: 2px solid #06090e;
-}
-
-.scoreboard-page::-webkit-scrollbar-thumb:hover {
-  background: #344154;
-}
-
-/* =========================================================
-   RESPONSIVE - TABLET
-========================================================= */
-
-@media (max-width: 950px) {
-  .scoreboard-content {
-    width: min(100% - 28px, 760px);
-  }
-
-  .players-grid {
-    grid-template-columns:
-      repeat(2, minmax(0, 1fr));
-  }
-
-  .bowler-card {
-    grid-column: span 2;
-  }
-
-  .exception-quick-grid {
-    grid-template-columns:
-      repeat(4, minmax(0, 1fr));
-  }
-
-  .run-buttons {
-    grid-template-columns:
-      repeat(3, minmax(0, 1fr));
-  }
-}
-
-/* =========================================================
-   RESPONSIVE - MOBILE
-========================================================= */
-
-@media (max-width: 700px) {
-  .scoreboard-header {
-    position: relative;
-
-    padding: 14px 16px;
-
-    align-items: flex-start;
-  }
-
-  .header-left {
-    gap: 12px;
-  }
-
-  .back-button {
-    width: 42px;
-    padding: 0;
-
-    justify-content: center;
-
-    font-size: 0;
-  }
-
-  .back-button svg {
-    margin: 0;
-  }
-
-  .page-brand h1 {
-    font-size: 17px;
-  }
-
-  .page-brand p {
-    font-size: 8px;
-  }
-
-  .brand-icon {
-    width: 40px;
-    height: 40px;
-  }
-
-  .role-badge {
-    padding: 0 9px;
-
-    font-size: 9px;
-  }
-
-  .role-badge svg {
-    display: none;
-  }
-
-  .scoreboard-content {
-    width: calc(100% - 20px);
-    margin-top: 16px;
-  }
-
-  .match-selector-card,
-  .score-hero,
-  .scoring-card,
-  .current-over-card,
-  .history-card {
-    padding: 18px;
-  }
-
-  .section-heading {
-    flex-direction: column;
-  }
-
-  .live-indicator {
-    align-self: flex-start;
-  }
-
-  .score-hero-top {
-    flex-direction: column;
-  }
-
-  .target-box {
-    width: 100%;
-    box-sizing: border-box;
-
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-
-    text-align: left;
-  }
-
-  .target-box strong {
-    margin: 0;
-  }
-
-  .score-meta {
-    gap: 7px;
-  }
-
-  .score-meta div {
-    flex: 1;
-    justify-content: center;
-  }
-
-  .start-match-card,
-  .completed-match-card,
-  .new-bowler-card {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .start-match-content {
-    width: 100%;
-  }
-
-  .primary-action-button,
-  .secondary-action-button,
-  .complete-button {
-    width: 100%;
-  }
-
-  .new-bowler-form {
-    width: 100%;
-    flex-direction: column;
-  }
-
-  .new-bowler-form input,
-.new-bowler-form select {
-    width: 100%;
-  }
-
-  .new-bowler-form button {
-    width: 100%;
-    min-height: 44px;
-  }
-
-  .players-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .bowler-card {
-    grid-column: auto;
-  }
-
-  .exception-quick-grid {
-    grid-template-columns:
-      repeat(2, minmax(0, 1fr));
-  }
-
-  .exception-input-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .wicket-type-field {
-    max-width: 100%;
-  }
-
-  .exception-preview {
-    grid-template-columns:
-      1fr 1fr;
-  }
-
-  .exception-preview > div:first-child {
-    grid-column: span 2;
-  }
-
-  .match-controls-card {
-    flex-direction: column;
-  }
-
-  .match-controls-card button {
-    width: 100%;
-  }
-}
-
-/* =========================================================
-   SMALL MOBILE
-========================================================= */
-
-@media (max-width: 430px) {
-  .page-brand p {
-    display: none;
-  }
-
-  .score-hero h2 {
-    font-size: 56px;
-  }
-
-  .score-meta {
-    display: grid;
-
-    grid-template-columns:
-      1fr 1fr;
-  }
-
-  .score-meta div:last-child {
-    grid-column: span 2;
-  }
-
-  .run-buttons {
-    grid-template-columns:
-      repeat(3, 1fr);
-
-    gap: 8px;
-  }
-
-  .run-button {
-    height: 58px;
-  }
-
-  .special-buttons {
-    grid-template-columns: 1fr;
-  }
-
-  .exception-preview {
-    grid-template-columns: 1fr;
-  }
-
-  .exception-preview > div:first-child {
-    grid-column: auto;
-  }
-
-  .history-row {
-    gap: 9px;
-  }
-}
-
-/* =========================================================
-   REDUCED MOTION
-========================================================= */
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
-@media (max-width: 700px) {
-  .completed-result-banner {
-    align-items: flex-start;
-    flex-wrap: wrap;
-  }
-
-  .completed-result-content {
-    min-width: calc(100% - 70px);
-  }
-
-  .completed-result-banner .secondary-action-button {
-    width: 100%;
-    justify-content: center;
-  }
-
-  .final-score-card {
-    grid-template-columns: 1fr;
-    gap: 16px;
-  }
-
-  .final-score-team:first-child,
-  .final-score-team:last-child {
-    text-align: center;
-  }
-
-  .final-score-vs {
-    display: none;
-  }
-}
-
-/* =========================================================
-   MYVSCRIC — PREMIUM BROADCAST SKIN
-   Visual-only overrides; existing scoring logic is unchanged.
-========================================================= */
-.scoreboard-page {
-  --sb-bg: #080d18;
-  --sb-card: rgba(17, 27, 44, .88);
-  --sb-card-2: rgba(22, 35, 54, .96);
-  --sb-border: rgba(148, 163, 184, .16);
-  --sb-text: #f8fafc;
-  --sb-muted: #9aaac0;
-  --sb-green: #b7f34a;
-  --sb-green-2: #83d52a;
-  --sb-green-soft: rgba(183, 243, 74, .12);
-  background:
-    radial-gradient(ellipse at 50% -12%, rgba(46, 90, 148, .28), transparent 48%),
-    radial-gradient(ellipse at 0% 35%, rgba(183, 243, 74, .06), transparent 32%),
-    linear-gradient(145deg, #070b13 0%, #0b1423 52%, #080d18 100%);
-  color: var(--sb-text);
-  letter-spacing: .01em;
-}
-.scoreboard-page::before { opacity: .13; background-size: 54px 54px; }
-
-.scoreboard-header {
-  background: rgba(7, 12, 22, .88);
-  border-bottom-color: rgba(183, 243, 74, .16);
-  box-shadow: 0 12px 40px rgba(0,0,0,.25);
-}
-.page-brand h1, .header-title, .scoreboard-header h1 {
-  letter-spacing: -.045em;
-}
-.back-button, .scoreboard-header button {
-  transition: transform .2s ease, border-color .2s ease, background .2s ease, box-shadow .2s ease;
-}
-.back-button:hover, .scoreboard-header button:hover {
-  border-color: rgba(183, 243, 74, .48);
-  box-shadow: 0 0 0 3px rgba(183, 243, 74, .07);
-  transform: translateY(-1px);
-}
-
-.match-scorecard, .current-over-card, .full-scorecard,
-.score-panel, .score-controls, .players-card, .match-controls-card,
-.history-card, .exception-panel, .completed-result-banner,
-.final-score-card, .score-hero, .innings-card {
-  border: 1px solid rgba(148, 163, 184, .16);
-  border-radius: 22px;
-  background: linear-gradient(145deg, rgba(21, 33, 52, .96), rgba(11, 19, 32, .97));
-  box-shadow: 0 18px 48px rgba(0, 0, 0, .24), inset 0 1px 0 rgba(255,255,255,.035);
-}
-.match-scorecard, .current-over-card, .full-scorecard {
-  backdrop-filter: blur(14px);
-}
-.score-hero {
-  position: relative;
-  overflow: hidden;
-  border-color: rgba(183, 243, 74, .25);
-  background:
-    radial-gradient(circle at 88% 12%, rgba(183, 243, 74, .13), transparent 30%),
-    linear-gradient(120deg, #14263a 0%, #0d1929 56%, #101d2d 100%);
-}
-.score-hero::after {
-  content: "";
-  position: absolute;
-  width: 220px;
-  height: 220px;
-  right: -95px;
-  top: -115px;
-  border: 1px solid rgba(183, 243, 74, .13);
-  border-radius: 50%;
-  box-shadow: 0 0 0 22px rgba(183, 243, 74, .025), 0 0 0 48px rgba(183, 243, 74, .02);
-  pointer-events: none;
-}
-.score-hero h2 {
-  color: #f8fafc;
-  font-weight: 850;
-  letter-spacing: -.065em;
-  text-shadow: 0 5px 25px rgba(0,0,0,.22);
-}
-.score-hero .live-badge, .live-badge, .scorecard-status {
-  border: 1px solid rgba(183, 243, 74, .28);
-  background: rgba(183, 243, 74, .10);
-  color: #d7ff8b;
-}
-.score-meta > div, .score-stat, .player-card, .batsman-card, .bowler-card {
-  border-color: rgba(148, 163, 184, .14);
-  background: rgba(5, 12, 23, .34);
-  border-radius: 15px;
-}
-.score-meta strong, .score-stat strong { color: #f8fafc; }
-
-button, .run-button, .special-button, .action-button,
-.primary-action-button, .secondary-action-button {
-  font-weight: 750;
-  letter-spacing: .005em;
-  transition: transform .16s ease, box-shadow .16s ease, filter .16s ease, border-color .16s ease;
-}
-button:hover, .run-button:hover, .special-button:hover,
-.action-button:hover, .primary-action-button:hover, .secondary-action-button:hover {
-  filter: brightness(1.08);
-}
-button:active, .run-button:active, .special-button:active,
-.action-button:active, .primary-action-button:active, .secondary-action-button:active {
-  transform: translateY(1px) scale(.99);
-}
-.run-button {
-  border: 1px solid rgba(183, 243, 74, .22);
-  background: linear-gradient(145deg, #23384a, #17283a);
-  color: #f8fafc;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.05);
-}
-.run-button:hover {
-  border-color: rgba(183, 243, 74, .62);
-  box-shadow: 0 8px 24px rgba(0,0,0,.2), 0 0 0 3px rgba(183,243,74,.06);
-}
-.primary-action-button, .start-match-button, .save-button {
-  background: linear-gradient(135deg, #c7ff68, #8edb34);
-  color: #14210a;
-  border: 1px solid rgba(225, 255, 184, .65);
-  box-shadow: 0 8px 24px rgba(142, 219, 52, .15);
-}
-.secondary-action-button {
-  background: rgba(148, 163, 184, .08);
-  border: 1px solid rgba(148, 163, 184, .2);
-  color: #dce6f4;
-}
-input, select, textarea {
-  background-color: #0b1524 !important;
-  color: #edf4ff !important;
-  border-color: rgba(148, 163, 184, .24) !important;
-  border-radius: 12px !important;
-  outline: none;
-}
-input:focus, select:focus, textarea:focus {
-  border-color: rgba(183, 243, 74, .65) !important;
-  box-shadow: 0 0 0 3px rgba(183, 243, 74, .09) !important;
-}
-.scorecard-title-row, .current-over-header {
-  padding-bottom: 16px;
-  border-bottom: 1px solid rgba(148, 163, 184, .13);
-}
-.scorecard-eyebrow, .eyebrow, .section-eyebrow {
-  color: #b7f34a;
-  letter-spacing: .16em;
-  font-weight: 800;
-}
-.scorecard-table-heading, .scorecard-bowling-heading, .scorecard-fow-heading {
-  color: #9eafc5;
-  background: rgba(4, 10, 19, .38);
-  border-radius: 10px;
-}
-.scorecard-batting-row, .scorecard-bowling-row, .scorecard-fow-row,
-.scorecard-summary-row {
-  border-bottom-color: rgba(148, 163, 184, .12);
-}
-.scorecard-batting-row:hover, .scorecard-bowling-row:hover, .scorecard-fow-row:hover {
-  background: rgba(183, 243, 74, .035);
-}
-.scorecard-total-row {
-  border: 1px solid rgba(183, 243, 74, .22);
-  border-radius: 12px;
-  background: rgba(183, 243, 74, .075);
-  color: #e4ffba;
-}
-.batting-now { color: #b7f34a; }
-.ball-result {
-  border: 1px solid rgba(148, 163, 184, .18);
-  background: linear-gradient(145deg, #223248, #152235);
-  color: #e8f0fb;
-  box-shadow: 0 5px 14px rgba(0,0,0,.16);
-}
-.ball-result.ball-extra {
-  border-color: rgba(250, 204, 21, .55);
-  background: rgba(250, 204, 21, .09);
-}
-.ball-result.ball-wicket {
-  border-color: rgba(248, 113, 113, .65);
-  background: rgba(239, 68, 68, .13);
-}
-.completed-result-banner {
-  border-color: rgba(183, 243, 74, .24);
-  background: linear-gradient(110deg, rgba(35, 56, 38, .8), rgba(15, 28, 34, .94));
-}
-.loading-overlay { backdrop-filter: blur(12px); }
-.loading-card {
-  border-color: rgba(183, 243, 74, .24);
-  background: linear-gradient(145deg, #17263a, #0a1220);
-}
-
-@media (max-width: 700px) {
-  .scoreboard-header { backdrop-filter: none; }
-  .match-scorecard, .current-over-card, .full-scorecard,
-  .score-panel, .score-controls, .players-card, .match-controls-card,
-  .history-card, .exception-panel, .completed-result-banner,
-  .final-score-card, .score-hero, .innings-card {
-    border-radius: 17px;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .scoreboard-page *,
-   .scoreboard-page *::before, .scoreboard-page *::after {
-    transition: none !important;
-    animation: none !important;
-  }
-}
-`}
-      </style>
     </div>
   );
 }
-
-
-
-// // import { useEffect, useMemo, useState } from "react";
-// // import { useNavigate } from "react-router-dom";
-// // import {
-// //   ArrowLeft,
-// //   ChevronDown,
-// //   CircleDot,
-// //   Clock3,
-// //   Flag,
-// //   History,
-// //   LogOut,
-// //   Play,
-// //   RotateCcw,
-// //   Save,
-// //   ShieldAlert,
-// //   Trophy,
-// //   User,
-// //   Users,
-// //   X,
-// //   Zap,
-// // } from "lucide-react";
-
-// // import {
-// //   inningsAPI,
-// //   matchAPI,
-// //   playerAPI,
-// //   scoreAPI,
-// //   tournamentAPI,
-// // } from "../services/api";
-
-// // /* =========================================================
-// //    HELPERS
-// // ========================================================= */
-
-// // const getStoredRole = () => {
-// //   try {
-// //     const user = JSON.parse(localStorage.getItem("user") || "{}");
-
-// //     return String(
-// //       user?.role || user?.userRole || user?.authorities?.[0]?.authority || "",
-// //     )
-// //       .replace("ROLE_", "")
-// //       .toUpperCase();
-// //   } catch {
-// //     return "";
-// //   }
-// // };
-
-// // const canManageScores = () => {
-// //   return ["ADMIN", "ORGANIZER", "SCORER"].includes(getStoredRole());
-// // };
-
-// // const emptyBatsman = {
-// //   name: "",
-// //   runs: 0,
-// //   balls: 0,
-// //   fours: 0,
-// //   sixes: 0,
-// // };
-
-// // const emptyBowler = {
-// //   name: "",
-// //   runs: 0,
-// //   wickets: 0,
-// //   balls: 0,
-// // };
-
-// // const emptyScore = {
-// //   teamName: "",
-// //   runs: 0,
-// //   wickets: 0,
-// //   balls: 0,
-// //   overs: "0.0",
-// //   target: null,
-// //   striker: { ...emptyBatsman },
-// //   nonStriker: { ...emptyBatsman },
-// //   bowler: { ...emptyBowler },
-// // };
-
-// // const normalizeResponse = (response) => {
-// //   return response?.data ?? response ?? {};
-// // };
-
-// // const getMatchId = (match) => {
-// //   return match?.id ?? match?.matchId;
-// // };
-
-// // const getTournamentId = (match) => {
-// //   return (
-// //     match?.tournamentId ??
-// //     match?.tournamentID ??
-// //     match?.tournament?.id ??
-// //     match?.tournament?.tournamentId
-// //   );
-// // };
-
-// // const getMatchStatus = (match) => {
-// //   return String(match?.status || "").toUpperCase();
-// // };
-
-// // const getTournamentName = (tournament) => {
-// //   return (
-// //     tournament?.name ||
-// //     tournament?.tournamentName ||
-// //     tournament?.tournament_name ||
-// //     tournament?.shortName ||
-// //     "Unnamed tournament"
-// //   );
-// // };
-
-// // const getTeamId = (match, side) => {
-// //   const team =
-// //     side === 1
-// //       ? match?.team1 || match?.teamA || match?.homeTeam
-// //       : match?.team2 || match?.teamB || match?.awayTeam;
-
-// //   return (
-// //     team?.id ||
-// //     (side === 1
-// //       ? match?.team1Id || match?.teamAId || match?.homeTeamId
-// //       : match?.team2Id || match?.teamBId || match?.awayTeamId)
-// //   );
-// // };
-
-// // const getTeamName = (match, side) => {
-// //   if (!match) return "";
-
-// //   if (side === 1) {
-// //     return (
-// //       match?.team1?.name ||
-// //       match?.team1?.teamName ||
-// //       match?.teamA?.name ||
-// //       match?.teamA?.teamName ||
-// //       match?.team1Name ||
-// //       match?.teamAName ||
-// //       match?.homeTeam?.name ||
-// //       match?.homeTeam?.teamName ||
-// //       match?.homeTeamName ||
-// //       "Team 1"
-// //     );
-// //   }
-
-// //   return (
-// //     match?.team2?.name ||
-// //     match?.team2?.teamName ||
-// //     match?.teamB?.name ||
-// //     match?.teamB?.teamName ||
-// //     match?.team2Name ||
-// //     match?.teamBName ||
-// //     match?.awayTeam?.name ||
-// //     match?.awayTeam?.teamName ||
-// //     match?.awayTeamName ||
-// //     "Team 2"
-// //   );
-// // };
-
-// // const getMatchName = (match) => {
-// //   const explicitName = match?.name || match?.matchName;
-
-// //   if (explicitName) {
-// //     return explicitName;
-// //   }
-
-// //   return `${getTeamName(match, 1)} vs ${getTeamName(match, 2)}`;
-// // };
-
-// // const getWinnerFromMatch = (match) => {
-// //   if (match?.winner) return match.winner;
-
-// //   const result = String(match?.result || "").trim();
-
-// //   const winnerMatch = result.match(/^(.*?)\s+won by\s+/i);
-
-// //   return winnerMatch?.[1]?.trim() || null;
-// // };
-
-// // const buildMatchUpdatePayload = (match, overrides = {}) => ({
-// //   name: match?.name || getMatchName(match),
-// //   tournamentId: getTournamentId(match) ? Number(getTournamentId(match)) : null,
-// //   teamAId: getTeamId(match, 1) ? Number(getTeamId(match, 1)) : null,
-// //   teamBId: getTeamId(match, 2) ? Number(getTeamId(match, 2)) : null,
-// //   matchDate: match?.matchDate || null,
-// //   time: match?.time || null,
-// //   venue: match?.venue || null,
-// //   matchType: match?.matchType || null,
-// //   overs: match?.overs ?? null,
-// //   status: overrides.status ?? match?.status ?? "SCHEDULED",
-// //   team1Score: overrides.team1Score ?? match?.team1Score ?? null,
-// //   team2Score: overrides.team2Score ?? match?.team2Score ?? null,
-// //   result: overrides.result ?? match?.result ?? null,
-// //   toss: match?.toss || null,
-// // });
-
-// // const normalizeMatch = (match) => ({
-// //   ...match,
-// //   tournamentId: getTournamentId(match),
-// //   name: getMatchName(match),
-// // });
-
-// // const getBallCount = (overs) => {
-// //   if (typeof overs === "number") {
-// //     const whole = Math.floor(overs);
-// //     const decimal = Math.round((overs - whole) * 10);
-
-// //     return whole * 6 + decimal;
-// //   }
-
-// //   if (typeof overs === "string" && overs.includes(".")) {
-// //     const [over, ball] = overs.split(".");
-// //     return Number(over || 0) * 6 + Number(ball || 0);
-// //   }
-
-// //   return 0;
-// // };
-
-// // const formatOvers = (balls) => {
-// //   const numericBalls = Number(balls || 0);
-
-// //   return `${Math.floor(numericBalls / 6)}.${numericBalls % 6}`;
-// // };
-
-// // /* =========================================================
-// //    COMPONENT
-// // ========================================================= */
-
-// // export default function Scoreboard() {
-// //   const navigate = useNavigate();
-// //   /* =========================================================
-// //    FULL CRICKET SCORECARD
-// // ========================================================= */
-
-// //   const MatchScorecard = ({
-// //     history = [],
-// //     score,
-// //     selectedMatch,
-// //     strikerName,
-// //     nonStrikerName,
-// //   }) => {
-// //     const number = (value) => {
-// //       const n = Number(value);
-// //       return Number.isFinite(n) ? n : 0;
-// //     };
-
-// //     const formatSR = (runs, balls) => {
-// //       const r = number(runs);
-// //       const b = number(balls);
-
-// //       return b > 0 ? ((r / b) * 100).toFixed(2) : "0.00";
-// //     };
-
-// //     const formatEconomy = (runs, balls) => {
-// //       const r = number(runs);
-// //       const b = number(balls);
-
-// //       return b > 0 ? (r / (b / 6)).toFixed(2) : "0.00";
-// //     };
-
-// //     const formatBowlerOvers = (balls) => {
-// //       const b = number(balls);
-
-// //       return `${Math.floor(b / 6)}.${b % 6}`;
-// //     };
-
-// //     const getWicketType = (ball) =>
-// //       String(ball?.wicketType || ball?.dismissalType || "WICKET").toUpperCase();
-
-// //     const getDismissalText = (ball) => {
-// //       if (!ball?.wicket) return "not out";
-
-// //       const type = getWicketType(ball);
-// //       const bowler = ball?.bowler || "—";
-// //       const description = String(ball?.description || "").trim();
-
-// //       switch (type) {
-// //         case "BOWLED":
-// //           return `b ${bowler}`;
-
-// //         case "CAUGHT":
-// //           return description
-// //             ? `c ${description} b ${bowler}`
-// //             : `c — b ${bowler}`;
-
-// //         case "STUMPED":
-// //           return description
-// //             ? `st ${description} b ${bowler}`
-// //             : `st — b ${bowler}`;
-
-// //         case "LBW":
-// //           return `lbw b ${bowler}`;
-
-// //         case "HIT_WICKET":
-// //           return `hit wicket b ${bowler}`;
-
-// //         case "RUN_OUT":
-// //           return description ? `run out (${description})` : "run out";
-
-// //         default:
-// //           return description
-// //             ? `${type.toLowerCase()} (${description})`
-// //             : `b ${bowler}`;
-// //       }
-// //     };
-
-// //     /* =======================================================
-// //      BATTING
-// //   ======================================================= */
-
-// //     const battingRows = useMemo(() => {
-// //       const map = new Map();
-
-// //       history.forEach((ball) => {
-// //         const batter = String(ball?.striker || "").trim();
-
-// //         if (!batter) return;
-
-// //         if (!map.has(batter)) {
-// //           map.set(batter, {
-// //             name: batter,
-// //             runs: 0,
-// //             balls: 0,
-// //             fours: 0,
-// //             sixes: 0,
-// //             wicket: false,
-// //             dismissal: "not out",
-// //           });
-// //         }
-
-// //         const row = map.get(batter);
-
-// //         const batsmanRuns = number(ball?.batsmanRuns);
-
-// //         const legalBall = Boolean(ball?.legalBall);
-
-// //         row.runs += batsmanRuns;
-
-// //         if (legalBall) {
-// //           row.balls += 1;
-// //         }
-
-// //         if (batsmanRuns === 4) {
-// //           row.fours += 1;
-// //         }
-
-// //         if (batsmanRuns === 6) {
-// //           row.sixes += 1;
-// //         }
-
-// //         if (ball?.wicket) {
-// //           row.wicket = true;
-// //           row.dismissal = getDismissalText(ball);
-// //         }
-// //       });
-
-// //       [strikerName, nonStrikerName].forEach((name) => {
-// //         const batter = String(name || "").trim();
-
-// //         if (!batter) return;
-
-// //         if (!map.has(batter)) {
-// //           map.set(batter, {
-// //             name: batter,
-// //             runs: 0,
-// //             balls: 0,
-// //             fours: 0,
-// //             sixes: 0,
-// //             wicket: false,
-// //             dismissal: "not out",
-// //           });
-// //         }
-// //       });
-
-// //       return Array.from(map.values());
-// //     }, [history, strikerName, nonStrikerName]);
-
-// //     /* =======================================================
-// //      EXTRAS
-// //   ======================================================= */
-
-// //     const extras = useMemo(() => {
-// //       let total = 0;
-// //       let wides = 0;
-// //       let noBalls = 0;
-// //       let byes = 0;
-// //       let legByes = 0;
-
-// //       history.forEach((ball) => {
-// //         const teamRuns = number(ball?.teamRuns);
-// //         const batsmanRuns = number(ball?.batsmanRuns);
-
-// //         const extraRuns = Math.max(0, teamRuns - batsmanRuns);
-
-// //         const label = String(ball?.label || "").toUpperCase();
-
-// //         total += extraRuns;
-
-// //         if (label.startsWith("WD")) {
-// //           wides += extraRuns;
-// //         } else if (label.startsWith("NB")) {
-// //           noBalls += Math.max(1, extraRuns);
-// //         } else if (label.includes("BYE") || label.startsWith("B")) {
-// //           byes += extraRuns;
-// //         } else if (label.includes("LEG") || label.startsWith("LB")) {
-// //           legByes += extraRuns;
-// //         }
-// //       });
-
-// //       return {
-// //         total,
-// //         wides,
-// //         noBalls,
-// //         byes,
-// //         legByes,
-// //       };
-// //     }, [history]);
-
-// //     /* =======================================================
-// //      BOWLING
-// //   ======================================================= */
-
-// //     const bowlingRows = useMemo(() => {
-// //       const map = new Map();
-
-// //       history.forEach((ball) => {
-// //         const bowler = String(ball?.bowler || "").trim();
-
-// //         if (!bowler) return;
-
-// //         if (!map.has(bowler)) {
-// //           map.set(bowler, {
-// //             name: bowler,
-// //             balls: 0,
-// //             runs: 0,
-// //             wickets: 0,
-// //             noBalls: 0,
-// //             wides: 0,
-// //             maidens: 0,
-// //           });
-// //         }
-
-// //         const row = map.get(bowler);
-
-// //         const teamRuns = number(ball?.teamRuns);
-
-// //         row.runs += teamRuns;
-
-// //         if (ball?.legalBall) {
-// //           row.balls += 1;
-// //         }
-
-// //         const label = String(ball?.label || "").toUpperCase();
-
-// //         if (label.startsWith("WD")) {
-// //           row.wides += Math.max(1, teamRuns);
-// //         }
-
-// //         if (label.startsWith("NB")) {
-// //           row.noBalls += 1;
-// //         }
-
-// //         /*
-// //          * Run out is not credited as a bowler wicket.
-// //          */
-// //         if (ball?.wicket && getWicketType(ball) !== "RUN_OUT") {
-// //           row.wickets += 1;
-// //         }
-// //       });
-
-// //       /*
-// //        * Maiden calculation per completed six-ball over.
-// //        */
-// //       const overMap = new Map();
-
-// //       history.forEach((ball) => {
-// //         if (!ball?.legalBall) return;
-
-// //         const bowler = String(ball?.bowler || "").trim();
-
-// //         if (!bowler) return;
-
-// //         const legalBefore = history
-// //           .slice(0, history.indexOf(ball))
-// //           .filter(
-// //             (item) =>
-// //               item?.legalBall && String(item?.bowler || "").trim() === bowler,
-// //           ).length;
-
-// //         const overNumber = Math.floor(legalBefore / 6);
-
-// //         const key = `${bowler}-${overNumber}`;
-
-// //         if (!overMap.has(key)) {
-// //           overMap.set(key, {
-// //             bowler,
-// //             overNumber,
-// //             balls: 0,
-// //             runs: 0,
-// //           });
-// //         }
-
-// //         const over = overMap.get(key);
-
-// //         over.balls += 1;
-// //         over.runs += number(ball?.teamRuns);
-// //       });
-
-// //       const rows = Array.from(map.values());
-
-// //       rows.forEach((row) => {
-// //         row.maidens = Array.from(overMap.values()).filter(
-// //           (over) =>
-// //             over.bowler === row.name && over.balls === 6 && over.runs === 0,
-// //         ).length;
-// //       });
-
-// //       return rows.map((row) => ({
-// //         ...row,
-// //         overs: formatBowlerOvers(row.balls),
-// //         economy: formatEconomy(row.runs, row.balls),
-// //       }));
-// //     }, [history]);
-
-// //     /* =======================================================
-// //      FALL OF WICKETS
-// //   ======================================================= */
-
-// //     const fallOfWickets = useMemo(() => {
-// //       const result = [];
-
-// //       let totalRuns = 0;
-// //       let legalBalls = 0;
-// //       let wicketNumber = 0;
-
-// //       history.forEach((ball) => {
-// //         totalRuns += number(ball?.teamRuns);
-
-// //         if (ball?.legalBall) {
-// //           legalBalls += 1;
-// //         }
-
-// //         if (ball?.wicket) {
-// //           wicketNumber += 1;
-
-// //           result.push({
-// //             number: wicketNumber,
-// //             batsman: ball?.striker || "Unknown",
-// //             score: `${totalRuns}-${wicketNumber}`,
-// //             over: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-// //             bowler: ball?.bowler || "—",
-// //             dismissal: getDismissalText(ball),
-// //           });
-// //         }
-// //       });
-
-// //       return result;
-// //     }, [history]);
-
-// //     /* =======================================================
-// //      TEAM
-// //   ======================================================= */
-
-// //     const battingTeam =
-// //       score?.teamName || getTeamName(selectedMatch, 1) || "Batting Team";
-
-// //     return (
-// //       <section className="full-scorecard">
-// //         {/* HEADER */}
-
-// //         <div className="scorecard-title-row">
-// //           <div>
-// //             <span className="scorecard-eyebrow">MATCH SCORECARD</span>
-
-// //             <h3>{battingTeam}</h3>
-// //           </div>
-
-// //           <div className="scorecard-status">{score?.overs || "0.0"} OVERS</div>
-// //         </div>
-
-// //         {/* =================================================
-// //           BATTING
-// //       ================================================= */}
-
-// //         <div className="scorecard-table-section">
-// //           <div className="scorecard-table-heading">
-// //             <span>Batter</span>
-
-// //             <div className="scorecard-heading-stats">
-// //               <span>R</span>
-// //               <span>B</span>
-// //               <span>4s</span>
-// //               <span>6s</span>
-// //               <span>SR</span>
-// //             </div>
-// //           </div>
-
-// //           {battingRows.length === 0 ? (
-// //             <div className="scorecard-empty-row">No batting data yet</div>
-// //           ) : (
-// //             battingRows.map((batter) => {
-// //               const isCurrent =
-// //                 batter.name === strikerName || batter.name === nonStrikerName;
-
-// //               return (
-// //                 <div
-// //                   key={batter.name}
-// //                   className={`scorecard-batting-row ${
-// //                     batter.wicket ? "scorecard-dismissed" : ""
-// //                   }`}
-// //                 >
-// //                   <div className="scorecard-batter-main">
-// //                     <div className="scorecard-batter-name">
-// //                       <strong>{batter.name}</strong>
-
-// //                       {isCurrent && !batter.wicket && (
-// //                         <span className="batting-now">●</span>
-// //                       )}
-// //                     </div>
-
-// //                     <div
-// //                       className={`scorecard-dismissal ${
-// //                         batter.wicket ? "dismissal-out" : ""
-// //                       }`}
-// //                     >
-// //                       {batter.dismissal}
-// //                     </div>
-// //                   </div>
-
-// //                   <div className="scorecard-batting-stats">
-// //                     <strong>{batter.runs}</strong>
-
-// //                     <span>{batter.balls}</span>
-
-// //                     <span>{batter.fours}</span>
-
-// //                     <span>{batter.sixes}</span>
-
-// //                     <span>{formatSR(batter.runs, batter.balls)}</span>
-// //                   </div>
-// //                 </div>
-// //               );
-// //             })
-// //           )}
-
-// //           {/* EXTRAS */}
-
-// //           <div className="scorecard-summary-row">
-// //             <strong>Extras</strong>
-
-// //             <span>
-// //               {extras.total} ( b {extras.byes}, lb {extras.legByes}, w{" "}
-// //               {extras.wides}, nb {extras.noBalls})
-// //             </span>
-// //           </div>
-
-// //           {/* TOTAL */}
-
-// //           <div className="scorecard-total-row">
-// //             <strong>Total</strong>
-
-// //             <strong>
-// //               {number(score?.runs)}-{number(score?.wickets)} (
-// //               {score?.overs || "0.0"})
-// //             </strong>
-// //           </div>
-
-// //           {/* DID NOT BAT */}
-
-// //           <div className="scorecard-did-not-bat">
-// //             <strong>Did not Bat</strong>
-
-// //             <span>No unused batting players loaded</span>
-// //           </div>
-// //         </div>
-
-// //         {/* =================================================
-// //           LAST WICKET
-// //       ================================================= */}
-
-// //         {fallOfWickets.length > 0 && (
-// //           <div className="scorecard-latest-wicket">
-// //             <div className="latest-wicket-left">
-// //               <span>LAST WICKET</span>
-
-// //               <strong>{fallOfWickets[fallOfWickets.length - 1].batsman}</strong>
-
-// //               <small>{fallOfWickets[fallOfWickets.length - 1].dismissal}</small>
-// //             </div>
-
-// //             <div className="latest-wicket-arrow">→</div>
-
-// //             <div className="latest-wicket-right">
-// //               <span>BOWLER</span>
-
-// //               <strong>{fallOfWickets[fallOfWickets.length - 1].bowler}</strong>
-
-// //               <small>Wicket delivery</small>
-// //             </div>
-// //           </div>
-// //         )}
-
-// //         {/* =================================================
-// //           BOWLING
-// //       ================================================= */}
-
-// //         <div className="scorecard-table-section">
-// //           <div className="scorecard-section-title">Bowling</div>
-
-// //           <div className="scorecard-bowling-heading">
-// //             <span>Bowler</span>
-
-// //             <div>
-// //               <span>O</span>
-// //               <span>M</span>
-// //               <span>R</span>
-// //               <span>W</span>
-// //               <span>NB</span>
-// //               <span>WD</span>
-// //               <span>ECO</span>
-// //             </div>
-// //           </div>
-
-// //           {bowlingRows.length === 0 ? (
-// //             <div className="scorecard-empty-row">No bowling data yet</div>
-// //           ) : (
-// //             bowlingRows.map((bowler) => (
-// //               <div key={bowler.name} className="scorecard-bowling-row">
-// //                 <strong>{bowler.name}</strong>
-
-// //                 <div>
-// //                   <span>{bowler.overs}</span>
-
-// //                   <span>{bowler.maidens}</span>
-
-// //                   <span>{bowler.runs}</span>
-
-// //                   <span className={bowler.wickets > 0 ? "bowler-wickets" : ""}>
-// //                     {bowler.wickets}
-// //                   </span>
-
-// //                   <span>{bowler.noBalls}</span>
-
-// //                   <span>{bowler.wides}</span>
-
-// //                   <span>{bowler.economy}</span>
-// //                 </div>
-// //               </div>
-// //             ))
-// //           )}
-// //         </div>
-
-// //         {/* =================================================
-// //           FALL OF WICKETS
-// //       ================================================= */}
-
-// //         <div className="scorecard-table-section">
-// //           <div className="scorecard-section-title">Fall of Wickets</div>
-
-// //           <div className="scorecard-fow-heading">
-// //             <span>Batsman</span>
-// //             <span>Score</span>
-// //             <span>Over</span>
-// //           </div>
-
-// //           {fallOfWickets.length === 0 ? (
-// //             <div className="scorecard-empty-row">No wickets yet</div>
-// //           ) : (
-// //             fallOfWickets.map((wicket) => (
-// //               <div
-// //                 key={`${wicket.batsman}-${wicket.number}`}
-// //                 className="scorecard-fow-row"
-// //               >
-// //                 <div>
-// //                   <strong>{wicket.batsman}</strong>
-
-// //                   <small>{wicket.dismissal}</small>
-// //                 </div>
-
-// //                 <strong>{wicket.score}</strong>
-
-// //                 <span>{wicket.over}</span>
-// //               </div>
-// //             ))
-// //           )}
-// //         </div>
-// //       </section>
-// //     );
-// //   };
-
-// //   /* -------------------------------------------------------
-// //      MATCH STATE
-// //   ------------------------------------------------------- */
-
-// //   const [matches, setMatches] = useState([]);
-// //   const [tournaments, setTournaments] = useState([]);
-// //   const [selectedTournamentId, setSelectedTournamentId] = useState("");
-// //   const [selectedMatch, setSelectedMatch] = useState(null);
-// //   const [matchId, setMatchId] = useState("");
-// //   const [currentInningsId, setCurrentInningsId] = useState(null);
-
-// //   const [loading, setLoading] = useState(false);
-// //   const [saving, setSaving] = useState(false);
-
-// //   const [error, setError] = useState("");
-// //   const [lastAction, setLastAction] = useState("");
-
-// //   /* -------------------------------------------------------
-// //      SCORE STATE
-// //   ------------------------------------------------------- */
-
-// //   const [score, setScore] = useState(emptyScore);
-
-// //   const [strikerName, setStrikerName] = useState("");
-// //   const [nonStrikerName, setNonStrikerName] = useState("");
-// //   const [bowlerName, setBowlerName] = useState("");
-// //   const [nextBowlerName, setNextBowlerName] = useState("");
-// //   const [registeredPlayers, setRegisteredPlayers] = useState([]);
-// //   const [playersLoading, setPlayersLoading] = useState(false);
-
-// //   const [currentOverBalls, setCurrentOverBalls] = useState([]);
-// //   const [history, setHistory] = useState([]);
-
-// //   const [selectedRuns, setSelectedRuns] = useState(0);
-
-// //   /* -------------------------------------------------------
-// //      MATCH STATUS
-// //   ------------------------------------------------------- */
-
-// //   const [inningsCompleted, setInningsCompleted] = useState(false);
-// //   const [matchCompleted, setMatchCompleted] = useState(false);
-// //   const [bowlerChangeRequired, setBowlerChangeRequired] = useState(false);
-
-// //   const [matchResult, setMatchResult] = useState(null);
-// //   const [firstInningsRuns, setFirstInningsRuns] = useState(null);
-// //   const [superOverActive, setSuperOverActive] = useState(false);
-// //   const [superOverInningsNumber, setSuperOverInningsNumber] = useState(0);
-// //   const [superOverFirstRuns, setSuperOverFirstRuns] = useState(null);
-
-// //   const [showCompletedMatchList, setShowCompletedMatchList] = useState(false);
-
-// //   /* -------------------------------------------------------
-// //      MANUAL EXCEPTION STATE
-// //   ------------------------------------------------------- */
-
-// //   const [showExceptionPanel, setShowExceptionPanel] = useState(false);
-
-// //   const [exceptionType, setExceptionType] = useState("NO_BALL");
-
-// //   const [exceptionRuns, setExceptionRuns] = useState(0);
-
-// //   const [exceptionWicket, setExceptionWicket] = useState(false);
-
-// //   const [exceptionWicketType, setExceptionWicketType] = useState("RUN_OUT");
-
-// //   const [exceptionDescription, setExceptionDescription] = useState("");
-
-// //   /* -------------------------------------------------------
-// //      PERMISSION
-// //   ------------------------------------------------------- */
-
-// //   const canUpdate = useMemo(() => canManageScores(), []);
-
-// //   /* =======================================================
-// //      LOAD MATCHES
-// //   ======================================================= */
-
-// //   const loadMatches = async () => {
-// //     try {
-// //       setLoading(true);
-// //       setError("");
-
-// //       if (!selectedTournamentId) {
-// //         setMatches([]);
-// //         return;
-// //       }
-
-// //       const response = await matchAPI.getAll();
-// //       const data = normalizeResponse(response);
-
-// //       const allMatches = (
-// //         Array.isArray(data)
-// //           ? data
-// //           : data?.data || data?.content || data?.matches || []
-// //       ).map(normalizeMatch);
-
-// //       const list = allMatches.filter(
-// //         (match) =>
-// //           String(getTournamentId(match)) === String(selectedTournamentId),
-// //       );
-
-// //       setMatches(list);
-// //     } catch (err) {
-// //       console.error("LOAD MATCHES ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to load matches.",
-// //       );
-// //     } finally {
-// //       setLoading(false);
-// //     }
-// //   };
-
-// //   const loadTournaments = async () => {
-// //     const response = await tournamentAPI.getAll();
-// //     const data = normalizeResponse(response);
-// //     const list = Array.isArray(data)
-// //       ? data
-// //       : data?.data || data?.content || data?.tournaments || [];
-
-// //     setTournaments(
-// //       list
-// //         .filter((tournament) => tournament?.id)
-// //         .map((tournament) => ({
-// //           ...tournament,
-// //           name: getTournamentName(tournament),
-// //         })),
-// //     );
-// //   };
-
-// //   useEffect(() => {
-// //     loadTournaments().catch((err) => {
-// //       console.error("LOAD TOURNAMENTS ERROR:", err);
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to load tournaments.",
-// //       );
-// //     });
-// //   }, []);
-
-// //   useEffect(() => {
-// //     setSelectedMatch(null);
-// //     setMatchId("");
-// //     resetScoreboardUI();
-
-// //     if (selectedTournamentId) {
-// //       loadMatches();
-// //     } else {
-// //       setMatches([]);
-// //     }
-// //   }, [selectedTournamentId]);
-
-// //   /* =======================================================
-// //      LOAD REGISTERED PLAYERS FOR THIS MATCH
-// //   ======================================================= */
-// //   useEffect(() => {
-// //     let cancelled = false;
-// //     const loadPlayers = async () => {
-// //       if (!selectedMatch) {
-// //         setRegisteredPlayers([]);
-// //         return;
-// //       }
-// //       try {
-// //         setPlayersLoading(true);
-// //         const response = await playerAPI.getAll();
-// //         const data = normalizeResponse(response);
-// //         const rows = Array.isArray(data)
-// //           ? data
-// //           : data?.data || data?.content || data?.players || [];
-// //         if (!cancelled) setRegisteredPlayers(rows.filter(Boolean));
-// //       } catch (err) {
-// //         console.error("LOAD REGISTERED PLAYERS ERROR:", err);
-// //         if (!cancelled) setRegisteredPlayers([]);
-// //       } finally {
-// //         if (!cancelled) setPlayersLoading(false);
-// //       }
-// //     };
-// //     loadPlayers();
-// //     return () => {
-// //       cancelled = true;
-// //     };
-// //   }, [selectedMatch?.id, selectedMatch?.matchId]);
-
-// //   const normalizePlayerOption = (player) => ({
-// //     id: player?.id ?? player?.playerId ?? player?.player_id ?? player?.name,
-// //     name: String(
-// //       player?.name || player?.playerName || player?.fullName || "",
-// //     ).trim(),
-// //     teamId:
-// //       player?.teamId ??
-// //       player?.team?.id ??
-// //       player?.team_id ??
-// //       player?.team?.teamId,
-// //     teamName: String(
-// //       player?.team?.teamName ||
-// //         player?.team?.name ||
-// //         player?.teamName ||
-// //         player?.team_name ||
-// //         "",
-// //     ).trim(),
-// //     role: String(player?.role || player?.playerRole || "").toLowerCase(),
-// //   });
-
-// //   const team1IdForPlayers = getTeamId(selectedMatch, 1);
-// //   const team2IdForPlayers = getTeamId(selectedMatch, 2);
-// //   const team1NameForPlayers = getTeamName(selectedMatch, 1);
-// //   const team2NameForPlayers = getTeamName(selectedMatch, 2);
-// //   const activeBattingSide =
-// //     String(score?.teamName || "") === String(team2NameForPlayers) ? 2 : 1;
-// //   const activeBowlingSide = 3 - activeBattingSide;
-// //   const battingTeamIdForPlayers =
-// //     activeBattingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
-// //   const bowlingTeamIdForPlayers =
-// //     activeBowlingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
-// //   const battingTeamNameForPlayers =
-// //     activeBattingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
-// //   const bowlingTeamNameForPlayers =
-// //     activeBowlingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
-// //   const playersForTeam = (teamId, teamName) =>
-// //     registeredPlayers
-// //       .map(normalizePlayerOption)
-// //       .filter(
-// //         (player) =>
-// //           player.name &&
-// //           ((teamId != null &&
-// //             player.teamId != null &&
-// //             String(player.teamId) === String(teamId)) ||
-// //             (teamName &&
-// //               player.teamName &&
-// //               player.teamName.toLowerCase() ===
-// //                 String(teamName).toLowerCase())),
-// //       )
-// //       .filter(
-// //         (player, index, list) =>
-// //           list.findIndex(
-// //             (candidate) =>
-// //               candidate.name.toLowerCase() === player.name.toLowerCase(),
-// //           ) === index,
-// //       )
-// //       .sort((a, b) => a.name.localeCompare(b.name));
-// //   const battingTeamPlayers = playersForTeam(
-// //     battingTeamIdForPlayers,
-// //     battingTeamNameForPlayers,
-// //   );
-// //   const bowlingTeamPlayers = playersForTeam(
-// //     bowlingTeamIdForPlayers,
-// //     bowlingTeamNameForPlayers,
-// //   );
-
-// //   /* =======================================================
-// //      RESET UI
-// //   ======================================================= */
-
-// //   const resetScoreboardUI = () => {
-// //     setScore(emptyScore);
-
-// //     setStrikerName("");
-// //     setNonStrikerName("");
-// //     setBowlerName("");
-// //     setNextBowlerName("");
-
-// //     setCurrentOverBalls([]);
-// //     setHistory([]);
-
-// //     setSelectedRuns(0);
-
-// //     setInningsCompleted(false);
-// //     setMatchCompleted(false);
-// //     setBowlerChangeRequired(false);
-
-// //     setMatchResult(null);
-// //     setFirstInningsRuns(null);
-
-// //     setLastAction("");
-
-// //     setShowExceptionPanel(false);
-
-// //     setExceptionType("NO_BALL");
-// //     setExceptionRuns(0);
-// //     setExceptionWicket(false);
-// //     setExceptionWicketType("RUN_OUT");
-// //     setExceptionDescription("");
-// //   };
-
-// //   /* =======================================================
-// //      INITIALIZE MATCH
-// //   ======================================================= */
-
-// //   const initializeMatch = async (match) => {
-// //     const id = getMatchId(match);
-
-// //     if (!id) return;
-
-// //     try {
-// //       setLoading(true);
-// //       setError("");
-
-// //       setSelectedMatch(match);
-// //       setMatchId(id);
-
-// //       resetScoreboardUI();
-
-// //       const status = getMatchStatus(match);
-// //       const shouldLoadScoreData = [
-// //         "LIVE",
-// //         "COMPLETED",
-// //         "INNINGS_COMPLETED",
-// //       ].includes(status);
-
-// //       /* CURRENT SCORE / INNINGS
-// //        *
-// //        * Scheduled matches normally do not have score data yet.
-// //        * Do not call the backend endpoints in that state because
-// //        * they correctly return 404 when no score/innings exists.
-// //        */
-// //       if (shouldLoadScoreData) {
-// //         try {
-// //           const scoreResponse = await scoreAPI.getCurrent(id);
-
-// //           const scoreData = normalizeResponse(scoreResponse);
-
-// //           if (scoreData && Object.keys(scoreData).length > 0) {
-// //             const balls = getBallCount(scoreData?.overs);
-
-// //             setScore({
-// //               ...emptyScore,
-// //               ...scoreData,
-// //               balls,
-// //               overs: scoreData?.overs || formatOvers(balls),
-// //               striker: {
-// //                 ...emptyBatsman,
-// //                 ...(scoreData?.striker || {}),
-// //               },
-// //               nonStriker: {
-// //                 ...emptyBatsman,
-// //                 ...(scoreData?.nonStriker || {}),
-// //               },
-// //               bowler: {
-// //                 ...emptyBowler,
-// //                 ...(scoreData?.bowler || {}),
-// //               },
-// //             });
-
-// //             setStrikerName(scoreData?.striker?.name || "");
-// //             setNonStrikerName(scoreData?.nonStriker?.name || "");
-// //             setBowlerName(scoreData?.bowler?.name || "");
-// //           }
-// //         } catch (err) {
-// //           console.log("No current score yet.");
-// //         }
-
-// //         try {
-// //           const inningsResponse = await inningsAPI.getCurrent(id);
-
-// //           const inningsPayload = normalizeResponse(inningsResponse);
-// //           const inningsData = Array.isArray(inningsPayload)
-// //             ? inningsPayload[inningsPayload.length - 1]
-// //             : inningsPayload?.data || inningsPayload;
-
-// //           if (inningsData) {
-// //             setCurrentInningsId(inningsData?.id || null);
-// //             const inningsRuns = Number(
-// //               inningsData?.runs ||
-// //                 inningsData?.totalRuns ||
-// //                 inningsData?.score ||
-// //                 0,
-// //             );
-
-// //             const inningsWickets = Number(
-// //               inningsData?.wickets || inningsData?.totalWickets || 0,
-// //             );
-
-// //             const inningsOvers =
-// //               inningsData?.overs ||
-// //               formatOvers(getBallCount(inningsData?.overs));
-
-// //             const inningsBalls = getBallCount(inningsOvers);
-
-// //             setScore((prev) => ({
-// //               ...prev,
-// //               runs: inningsRuns || prev.runs,
-// //               wickets: inningsWickets || prev.wickets,
-// //               balls: inningsBalls || prev.balls,
-// //               overs: inningsOvers || prev.overs,
-// //               teamName:
-// //                 inningsData?.battingTeam?.name ||
-// //                 inningsData?.teamName ||
-// //                 prev.teamName,
-// //               target:
-// //                 inningsData?.target || inningsData?.targetRuns || prev.target,
-// //             }));
-// //           }
-// //         } catch (err) {
-// //           console.log("No innings data yet.");
-// //         }
-// //       }
-
-// //       const completed = status === "COMPLETED";
-
-// //       setMatchCompleted(completed);
-
-// //       setInningsCompleted(status === "INNINGS_COMPLETED" || completed);
-
-// //       if (completed) {
-// //         setMatchResult({
-// //           winner: getWinnerFromMatch(match),
-// //           result: match?.result || "Match completed",
-// //           firstInningsScore: match?.team1Score ?? match?.team1Runs ?? null,
-// //           secondInningsScore: match?.team2Score ?? match?.team2Runs ?? null,
-// //           winnerTeam: null,
-// //           resultType: "COMPLETED",
-// //         });
-
-// //         if (match?.team1Score !== undefined && match?.team1Score !== null) {
-// //           setFirstInningsRuns(Number(match.team1Score));
-// //         }
-// //       }
-// //     } catch (err) {
-// //       console.error("INITIALIZE MATCH ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message || err?.message || "Unable to open match.",
-// //       );
-// //     } finally {
-// //       setLoading(false);
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      SELECT MATCH
-// //   ======================================================= */
-
-// //   const handleMatchSelect = async (event) => {
-// //     const id = event.target.value;
-
-// //     if (!id) {
-// //       setSelectedMatch(null);
-// //       setMatchId("");
-// //       resetScoreboardUI();
-// //       return;
-// //     }
-
-// //     const match = matches.find(
-// //       (item) => String(getMatchId(item)) === String(id),
-// //     );
-
-// //     if (match) {
-// //       await initializeMatch(match);
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      START MATCH
-// //   ======================================================= */
-
-// //   const handleStartMatch = async () => {
-// //     if (!canUpdate) {
-// //       setError("You do not have permission to start this match.");
-// //       return;
-// //     }
-
-// //     if (!matchId) {
-// //       setError("Please select a match first.");
-// //       return;
-// //     }
-
-// //     try {
-// //       setSaving(true);
-// //       setError("");
-
-// //       await matchAPI.start(matchId);
-
-// //       setLastAction("Match started successfully.");
-
-// //       await loadMatches();
-
-// //       const refreshedMatch =
-// //         matches.find((item) => String(getMatchId(item)) === String(matchId)) ||
-// //         selectedMatch;
-
-// //       if (refreshedMatch) {
-// //         await initializeMatch({
-// //           ...refreshedMatch,
-// //           status: "LIVE",
-// //         });
-// //       }
-// //     } catch (err) {
-// //       console.error("START MATCH ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to start match.",
-// //       );
-// //     } finally {
-// //       setSaving(false);
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      ANOTHER MATCH
-// //   ======================================================= */
-
-// //   const handleAnotherMatch = () => {
-// //     setSuperOverActive(false);
-// //     setSuperOverInningsNumber(0);
-// //     setSuperOverFirstRuns(null);
-// //     setSelectedMatch(null);
-// //     setMatchId("");
-// //     resetScoreboardUI();
-// //     setShowCompletedMatchList(false);
-// //   };
-
-// //   /* =======================================================
-// //      BALL ENTRY
-// //   ======================================================= */
-
-// //   const createBallEntry = ({
-// //     label,
-// //     teamRuns,
-// //     batsmanRuns = 0,
-// //     wicket = false,
-// //     legalBall = true,
-// //     wicketType = "",
-// //     description = "",
-// //   }) => {
-// //     return {
-// //       id: `${Date.now()}-${Math.random()}`,
-
-// //       label,
-
-// //       teamRuns: Number(teamRuns || 0),
-
-// //       batsmanRuns: Number(batsmanRuns || 0),
-
-// //       wicket: Boolean(wicket),
-
-// //       legalBall: Boolean(legalBall),
-
-// //       wicketType,
-
-// //       description,
-
-// //       overBallNumber: currentOverBalls.length + 1,
-
-// //       striker: strikerName,
-
-// //       nonStriker: nonStrikerName,
-
-// //       bowler: bowlerName,
-
-// //       timestamp: new Date().toLocaleTimeString(),
-// //     };
-// //   };
-
-// //   /* =======================================================
-// //      CORE DELIVERY FUNCTION
-// //   ======================================================= */
-
-// //   const recordDelivery = async ({
-// //     runs = 0,
-// //     batsmanRuns = null,
-// //     wicket = false,
-// //     label = "",
-// //     legalBall = true,
-// //     wicketType = "",
-// //     description = "",
-// //   }) => {
-// //     if (!canUpdate) {
-// //       setError("You do not have permission to update scores.");
-// //       return false;
-// //     }
-
-// //     if (!matchId) {
-// //       setError("Please select a match.");
-// //       return false;
-// //     }
-
-// //     if (matchCompleted || inningsCompleted) {
-// //       setError("This innings/match has already been completed.");
-// //       return false;
-// //     }
-
-// //     if (bowlerChangeRequired) {
-// //       setError("Please enter the new bowler before recording a ball.");
-// //       return false;
-// //     }
-
-// //     if (!strikerName || !nonStrikerName || !bowlerName) {
-// //       setError("Please enter striker, non-striker and bowler before scoring.");
-// //       return false;
-// //     }
-
-// //     const numericRuns = Number(runs || 0);
-
-// //     const numericBatsmanRuns =
-// //       batsmanRuns === null ? numericRuns : Number(batsmanRuns || 0);
-
-// //     if (numericRuns < 0 || numericBatsmanRuns < 0) {
-// //       setError("Runs cannot be negative.");
-// //       return false;
-// //     }
-
-// //     if (numericBatsmanRuns > numericRuns) {
-// //       setError("Batsman runs cannot be greater than total team runs.");
-// //       return false;
-// //     }
-
-// //     try {
-// //       setSaving(true);
-// //       setError("");
-
-// //       /* ---------------------------------------------------
-// //          SEND TO BACKEND
-// //       --------------------------------------------------- */
-
-// //       await scoreAPI.recordBall({
-// //         matchId: Number(matchId),
-
-// //         runs: numericRuns,
-
-// //         wicket: Boolean(wicket),
-
-// //         ballType: label,
-
-// //         batsmanRuns: numericBatsmanRuns,
-
-// //         wicketType: wicket ? wicketType : null,
-
-// //         description: description || null,
-
-// //         legalBall: Boolean(legalBall),
-// //       });
-
-// //       /* ---------------------------------------------------
-// //          SCORE UPDATE
-// //       --------------------------------------------------- */
-
-// //       const previousScore = score;
-
-// //       const newRuns = Number(previousScore.runs || 0) + numericRuns;
-
-// //       const newWickets = Number(previousScore.wickets || 0) + (wicket ? 1 : 0);
-
-// //       const newBalls = Number(previousScore.balls || 0) + (legalBall ? 1 : 0);
-
-// //       const newOvers = formatOvers(newBalls);
-
-// //       /* ---------------------------------------------------
-// //          STRIKER UPDATE
-// //       --------------------------------------------------- */
-
-// //       const updatedStriker = {
-// //         ...previousScore.striker,
-
-// //         name: strikerName,
-
-// //         runs: Number(previousScore.striker?.runs || 0) + numericBatsmanRuns,
-
-// //         balls: Number(previousScore.striker?.balls || 0) + (legalBall ? 1 : 0),
-
-// //         fours:
-// //           Number(previousScore.striker?.fours || 0) +
-// //           (numericBatsmanRuns === 4 ? 1 : 0),
-
-// //         sixes:
-// //           Number(previousScore.striker?.sixes || 0) +
-// //           (numericBatsmanRuns === 6 ? 1 : 0),
-// //       };
-
-// //       /* ---------------------------------------------------
-// //          BOWLER UPDATE
-// //       --------------------------------------------------- */
-
-// //       const updatedBowler = {
-// //         ...previousScore.bowler,
-
-// //         name: bowlerName,
-
-// //         runs: Number(previousScore.bowler?.runs || 0) + numericRuns,
-
-// //         wickets: Number(previousScore.bowler?.wickets || 0) + (wicket ? 1 : 0),
-
-// //         balls: Number(previousScore.bowler?.balls || 0) + (legalBall ? 1 : 0),
-// //       };
-
-// //       /* ---------------------------------------------------
-// //          UPDATE SCORE
-// //       --------------------------------------------------- */
-
-// //       setScore((prev) => ({
-// //         ...prev,
-
-// //         runs: newRuns,
-
-// //         wickets: newWickets,
-
-// //         balls: newBalls,
-
-// //         overs: newOvers,
-
-// //         striker: updatedStriker,
-
-// //         bowler: updatedBowler,
-// //       }));
-
-// //       /* ---------------------------------------------------
-// //          DISPLAY ENTRY
-// //       --------------------------------------------------- */
-
-// //       const entry = createBallEntry({
-// //         label,
-// //         teamRuns: numericRuns,
-// //         batsmanRuns: numericBatsmanRuns,
-// //         wicket,
-// //         legalBall,
-// //         wicketType,
-// //         description,
-// //       });
-
-// //       setCurrentOverBalls((prev) => {
-// //         const next = [...prev, entry];
-
-// //         return next;
-// //       });
-
-// //       setHistory((prev) => [
-// //         ...prev,
-
-// //         {
-// //           ...entry,
-
-// //           previousScore: {
-// //             ...previousScore,
-
-// //             striker: {
-// //               ...previousScore.striker,
-// //             },
-
-// //             nonStriker: {
-// //               ...previousScore.nonStriker,
-// //             },
-
-// //             bowler: {
-// //               ...previousScore.bowler,
-// //             },
-// //           },
-// //         },
-// //       ]);
-
-// //       /* ---------------------------------------------------
-// //          STRIKE ROTATION
-// //       --------------------------------------------------- */
-
-// //       let shouldSwapStrike = numericBatsmanRuns % 2 === 1;
-
-// //       /* ---------------------------------------------------
-// //          WICKET
-// //       --------------------------------------------------- */
-
-// //       if (wicket) {
-// //         setStrikerName("");
-// //         setScore((prev) => ({
-// //           ...prev,
-// //           striker: {
-// //             ...emptyBatsman,
-// //           },
-// //         }));
-// //       }
-
-// //       /* ---------------------------------------------------
-// //          END OF OVER
-// //       --------------------------------------------------- */
-
-// //       if (legalBall && newBalls % 6 === 0) {
-// //         shouldSwapStrike = !shouldSwapStrike;
-
-// //         setCurrentOverBalls([]);
-
-// //         setBowlerChangeRequired(true);
-
-// //         setNextBowlerName("");
-
-// //         setLastAction(
-// //           `${label || "Ball"} recorded. Over completed. Enter new bowler.`,
-// //         );
-// //       } else {
-// //         setLastAction(`${label || "Ball"} recorded successfully.`);
-// //       }
-
-// //       /* ---------------------------------------------------
-// //          STRIKE SWAP
-// //       --------------------------------------------------- */
-
-// //       if (!wicket && shouldSwapStrike) {
-// //         const rotatedStriker = nonStrikerName;
-// //         const rotatedNonStriker = strikerName;
-
-// //         setStrikerName(rotatedStriker);
-// //         setNonStrikerName(rotatedNonStriker);
-
-// //         setScore((prev) => ({
-// //           ...prev,
-// //           striker: {
-// //             ...prev.nonStriker,
-// //             name: rotatedStriker,
-// //           },
-// //           nonStriker: {
-// //             ...prev.striker,
-// //             name: rotatedNonStriker,
-// //           },
-// //         }));
-// //       }
-
-// //       /* ---------------------------------------------------
-// //          TARGET CHECK
-// //       --------------------------------------------------- */
-
-// //       const target = Number(previousScore.target || 0);
-
-// //       if (target > 0 && newRuns >= target) {
-// //         const result = getFinalMatchResult(newRuns, newWickets);
-
-// //         setMatchResult(result);
-// //         setMatchCompleted(true);
-// //         setInningsCompleted(true);
-// //         setLastAction(result.result);
-
-// //         try {
-// //           await matchAPI.update(
-// //             matchId,
-// //             buildMatchUpdatePayload(selectedMatch, {
-// //               status: "COMPLETED",
-// //               team1Score: result.firstInningsScore,
-// //               team2Score: result.secondInningsScore,
-// //               result: result.result,
-// //             }),
-// //           );
-
-// //           setSelectedMatch((previous) => ({
-// //             ...previous,
-// //             status: "COMPLETED",
-// //             team1Score: result.firstInningsScore,
-// //             team2Score: result.secondInningsScore,
-// //             result: result.result,
-// //             winner: result.winner,
-// //           }));
-
-// //           await loadMatches();
-// //         } catch (completeError) {
-// //           console.error("AUTO COMPLETE ERROR:", completeError);
-// //         }
-// //       }
-
-// //       /* ---------------------------------------------------
-// //          ALL OUT
-// //       --------------------------------------------------- */
-
-// //       if (newWickets >= 10) {
-// //         setInningsCompleted(true);
-
-// //         if (target > 0 && !matchCompleted) {
-// //           const result = getFinalMatchResult(newRuns, newWickets);
-
-// //           setMatchResult(result);
-// //           setMatchCompleted(true);
-// //           setLastAction(result.result);
-
-// //           try {
-// //             await matchAPI.update(matchId, {
-// //               ...selectedMatch,
-// //               status: "COMPLETED",
-// //               team1Score: result.firstInningsScore,
-// //               team2Score: result.secondInningsScore,
-// //               result: result.result,
-// //               winner: result.winner,
-// //             });
-
-// //             setSelectedMatch((previous) => ({
-// //               ...previous,
-// //               status: "COMPLETED",
-// //               team1Score: result.firstInningsScore,
-// //               team2Score: result.secondInningsScore,
-// //               result: result.result,
-// //               winner: result.winner,
-// //             }));
-
-// //             await loadMatches();
-// //           } catch (completeError) {
-// //             console.error("AUTO COMPLETE ALL OUT ERROR:", completeError);
-// //           }
-// //         } else if (!matchCompleted) {
-// //           setLastAction("All out. Innings completed.");
-// //         }
-// //       }
-
-// //       return true;
-// //     } catch (err) {
-// //       console.error("RECORD BALL ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to record delivery.",
-// //       );
-
-// //       return false;
-// //     } finally {
-// //       setSaving(false);
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      NORMAL RUN
-// //   ======================================================= */
-
-// //   const handleRuns = async (runs) => {
-// //     setSelectedRuns(runs);
-
-// //     await recordDelivery({
-// //       runs,
-// //       batsmanRuns: runs,
-// //       wicket: false,
-// //       label: String(runs),
-// //       legalBall: true,
-// //     });
-// //   };
-
-// //   /* =======================================================
-// //      DOT BALL
-// //   ======================================================= */
-
-// //   const handleDotBall = async () => {
-// //     setSelectedRuns(0);
-
-// //     await recordDelivery({
-// //       runs: 0,
-// //       batsmanRuns: 0,
-// //       wicket: false,
-// //       label: "0",
-// //       legalBall: true,
-// //     });
-// //   };
-
-// //   /* =======================================================
-// //      SIMPLE WIDE
-// //   ======================================================= */
-
-// //   const handleWide = async () => {
-// //     await recordDelivery({
-// //       runs: 1,
-// //       batsmanRuns: 0,
-// //       wicket: false,
-// //       label: "WD",
-// //       legalBall: false,
-// //     });
-// //   };
-
-// //   /* =======================================================
-// //      SIMPLE NO BALL
-// //   ======================================================= */
-
-// //   const handleNoBall = async () => {
-// //     await recordDelivery({
-// //       runs: 1,
-// //       batsmanRuns: 0,
-// //       wicket: false,
-// //       label: "NB",
-// //       legalBall: false,
-// //     });
-// //   };
-
-// //   /* =======================================================
-// //      SIMPLE WICKET
-// //   ======================================================= */
-
-// //   const handleWicket = async () => {
-// //     await recordDelivery({
-// //       runs: 0,
-// //       batsmanRuns: 0,
-// //       wicket: true,
-// //       label: "W",
-// //       legalBall: true,
-// //       wicketType: "WICKET",
-// //     });
-// //   };
-
-// //   /* =======================================================
-// //      MANUAL EXCEPTION
-// //   ======================================================= */
-
-// //   const recordManualException = async () => {
-// //     let totalRuns = 0;
-// //     let batsmanRuns = 0;
-// //     let legalBall = true;
-// //     let label = "";
-
-// //     /* ---------------------------------------------------
-// //        NO BALL
-// //     --------------------------------------------------- */
-
-// //     if (exceptionType === "NO_BALL") {
-// //       const batRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = 1 + batRuns;
-
-// //       batsmanRuns = batRuns;
-
-// //       legalBall = false;
-
-// //       if (exceptionWicket) {
-// //         label = "NB + W";
-// //       } else if (batRuns > 0) {
-// //         label = `NB + ${batRuns}`;
-// //       } else {
-// //         label = "NB";
-// //       }
-// //     }
-
-// //     /* ---------------------------------------------------
-// //        WIDE
-// //     --------------------------------------------------- */
-
-// //     if (exceptionType === "WIDE") {
-// //       const wideRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = 1 + wideRuns;
-
-// //       batsmanRuns = 0;
-
-// //       legalBall = false;
-
-// //       if (exceptionWicket) {
-// //         label = "WD + W";
-// //       } else if (wideRuns > 0) {
-// //         label = `WD + ${wideRuns}`;
-// //       } else {
-// //         label = "WD";
-// //       }
-// //     }
-
-// //     /* ---------------------------------------------------
-// //        LEGAL WICKET
-// //     --------------------------------------------------- */
-
-// //     if (exceptionType === "LEGAL_WICKET") {
-// //       const batRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = batRuns;
-
-// //       batsmanRuns = batRuns;
-
-// //       legalBall = true;
-
-// //       if (batRuns > 0) {
-// //         label = `${batRuns} + W`;
-// //       } else {
-// //         label = "W";
-// //       }
-// //     }
-
-// //     /* ---------------------------------------------------
-// //        RUN OUT
-// //     --------------------------------------------------- */
-
-// //     if (exceptionType === "RUN_OUT") {
-// //       const batRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = batRuns;
-
-// //       batsmanRuns = batRuns;
-
-// //       legalBall = true;
-
-// //       if (batRuns > 0) {
-// //         label = `${batRuns} + W (RUN OUT)`;
-// //       } else {
-// //         label = "W (RUN OUT)";
-// //       }
-// //     }
-
-// //     const success = await recordDelivery({
-// //       runs: totalRuns,
-
-// //       batsmanRuns,
-
-// //       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-
-// //       label,
-
-// //       legalBall,
-
-// //       wicketType:
-// //         exceptionWicket || exceptionType === "RUN_OUT"
-// //           ? exceptionWicketType || "RUN_OUT"
-// //           : "",
-
-// //       description: exceptionDescription,
-// //     });
-
-// //     if (success) {
-// //       setExceptionRuns(0);
-
-// //       setExceptionWicket(false);
-
-// //       setExceptionWicketType("RUN_OUT");
-
-// //       setExceptionDescription("");
-
-// //       setExceptionType("NO_BALL");
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      QUICK EXCEPTION BUTTONS
-// //   ======================================================= */
-
-// //   const applyQuickException = async (type) => {
-// //     if (type === "NB_W") {
-// //       setExceptionType("NO_BALL");
-// //       setExceptionRuns(0);
-// //       setExceptionWicket(true);
-// //       setExceptionWicketType("RUN_OUT");
-
-// //       await recordDelivery({
-// //         runs: 1,
-// //         batsmanRuns: 0,
-// //         wicket: true,
-// //         label: "NB + W",
-// //         legalBall: false,
-// //         wicketType: "RUN_OUT",
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "NB_4") {
-// //       setExceptionType("NO_BALL");
-// //       setExceptionRuns(4);
-// //       setExceptionWicket(false);
-
-// //       await recordDelivery({
-// //         runs: 5,
-// //         batsmanRuns: 4,
-// //         wicket: false,
-// //         label: "NB + 4",
-// //         legalBall: false,
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "NB_6") {
-// //       setExceptionType("NO_BALL");
-// //       setExceptionRuns(6);
-// //       setExceptionWicket(false);
-
-// //       await recordDelivery({
-// //         runs: 7,
-// //         batsmanRuns: 6,
-// //         wicket: false,
-// //         label: "NB + 6",
-// //         legalBall: false,
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "WD_W") {
-// //       setExceptionType("WIDE");
-// //       setExceptionRuns(0);
-// //       setExceptionWicket(true);
-// //       setExceptionWicketType("RUN_OUT");
-
-// //       await recordDelivery({
-// //         runs: 1,
-// //         batsmanRuns: 0,
-// //         wicket: true,
-// //         label: "WD + W",
-// //         legalBall: false,
-// //         wicketType: "RUN_OUT",
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "WD_4") {
-// //       setExceptionType("WIDE");
-// //       setExceptionRuns(4);
-// //       setExceptionWicket(false);
-
-// //       await recordDelivery({
-// //         runs: 5,
-// //         batsmanRuns: 0,
-// //         wicket: false,
-// //         label: "WD + 4",
-// //         legalBall: false,
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "WD_6") {
-// //       setExceptionType("WIDE");
-// //       setExceptionRuns(6);
-// //       setExceptionWicket(false);
-
-// //       await recordDelivery({
-// //         runs: 7,
-// //         batsmanRuns: 0,
-// //         wicket: false,
-// //         label: "WD + 6",
-// //         legalBall: false,
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "1_W") {
-// //       await recordDelivery({
-// //         runs: 1,
-// //         batsmanRuns: 1,
-// //         wicket: true,
-// //         label: "1 + W",
-// //         legalBall: true,
-// //         wicketType: "RUN_OUT",
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "2_W") {
-// //       await recordDelivery({
-// //         runs: 2,
-// //         batsmanRuns: 2,
-// //         wicket: true,
-// //         label: "2 + W",
-// //         legalBall: true,
-// //         wicketType: "RUN_OUT",
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "3_W") {
-// //       await recordDelivery({
-// //         runs: 3,
-// //         batsmanRuns: 3,
-// //         wicket: true,
-// //         label: "3 + W",
-// //         legalBall: true,
-// //         wicketType: "RUN_OUT",
-// //       });
-
-// //       return;
-// //     }
-
-// //     if (type === "W") {
-// //       await recordDelivery({
-// //         runs: 0,
-// //         batsmanRuns: 0,
-// //         wicket: true,
-// //         label: "W",
-// //         legalBall: true,
-// //         wicketType: "RUN_OUT",
-// //       });
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      CHANGE BOWLER
-// //   ======================================================= */
-
-// //   const changeBowler = () => {
-// //     if (!nextBowlerName.trim()) {
-// //       setError("Enter the new bowler name.");
-// //       return;
-// //     }
-
-// //     setBowlerName(nextBowlerName.trim());
-
-// //     setScore((prev) => ({
-// //       ...prev,
-
-// //       bowler: {
-// //         ...emptyBowler,
-// //         name: nextBowlerName.trim(),
-// //       },
-// //     }));
-
-// //     setNextBowlerName("");
-
-// //     setBowlerChangeRequired(false);
-
-// //     setLastAction(`New bowler set: ${nextBowlerName.trim()}`);
-
-// //     setError("");
-// //   };
-
-// //   /* =======================================================
-// //      UNDO
-// //   ======================================================= */
-
-// //   const undoLastBall = async () => {
-// //     if (!canUpdate) {
-// //       setError("You do not have permission to undo.");
-// //       return;
-// //     }
-
-// //     if (history.length === 0) {
-// //       setError("Nothing to undo.");
-// //       return;
-// //     }
-
-// //     /*
-// //       IMPORTANT:
-// //       This restores frontend state.
-
-// //       If your backend has an undo/delete-ball endpoint,
-// //       connect it here as well.
-// //     */
-
-// //     const last = history[history.length - 1];
-
-// //     if (!last?.previousScore) {
-// //       setError("Unable to restore previous score.");
-// //       return;
-// //     }
-
-// //     setScore(last.previousScore);
-
-// //     setStrikerName(last.previousScore?.striker?.name || "");
-// //     setNonStrikerName(last.previousScore?.nonStriker?.name || "");
-// //     setBowlerName(last.previousScore?.bowler?.name || "");
-
-// //     setHistory((prev) => prev.slice(0, -1));
-
-// //     setCurrentOverBalls((prev) => {
-// //       if (prev.length > 0) {
-// //         return prev.slice(0, -1);
-// //       }
-
-// //       return [];
-// //     });
-
-// //     setBowlerChangeRequired(false);
-
-// //     setLastAction(`Undo: ${last.label || "last delivery"}`);
-// //   };
-
-// //   /* =======================================================
-// //      END FIRST INNINGS
-// //   ======================================================= */
-
-// //   // const endFirstInnings = async () => {
-// //   //   if (!canUpdate) {
-// //   //     setError("You do not have permission.");
-// //   //     return;
-// //   //   }
-
-// //   //   if (!matchId) {
-// //   //     setError("Please select a match.");
-// //   //     return;
-// //   //   }
-
-// //   //   try {
-// //   //     setSaving(true);
-// //   //     setError("");
-
-// //   //     let inningsId = currentInningsId;
-
-// //   //     if (!inningsId) {
-// //   //       const response = await inningsAPI.getCurrent(matchId);
-// //   //       const payload = normalizeResponse(response);
-// //   //       const latest = Array.isArray(payload)
-// //   //         ? payload[payload.length - 1]
-// //   //         : payload?.data || payload;
-// //   //       inningsId = latest?.id;
-// //   //     }
-
-// //   //     if (!inningsId) {
-// //   //       throw new Error("Current innings was not found.");
-// //   //     }
-
-// //   //     await inningsAPI.complete(inningsId);
-// //   //     setCurrentInningsId(inningsId);
-// //   //     setInningsCompleted(true);
-// //   //     setLastAction("First innings completed. Start the second innings.");
-// //   //   } catch (err) {
-// //   //     setError(
-// //   //       err?.response?.data?.message ||
-// //   //         err?.message ||
-// //   //         "Unable to complete first innings.",
-// //   //     );
-// //   //   } finally {
-// //   //     setSaving(false);
-// //   //   }
-// //   // };
-// //   const endFirstInnings = async () => {
-// //     if (!canUpdate) {
-// //       setError("You do not have permission.");
-// //       return;
-// //     }
-
-// //     if (!matchId) {
-// //       setError("Please select a match.");
-// //       return;
-// //     }
-
-// //     try {
-// //       setSaving(true);
-// //       setError("");
-
-// //       console.log("ENDING INNINGS");
-// //       console.log("Match ID:", matchId);
-// //       console.log("Current innings ID:", currentInningsId);
-
-// //       let inningsId = currentInningsId;
-
-// //       // --------------------------------------------------
-// //       // IF WE DON'T HAVE ID, LOAD CURRENT INNINGS
-// //       // --------------------------------------------------
-
-// //       if (!inningsId) {
-// //         const response = await inningsAPI.getCurrent(Number(matchId));
-
-// //         const data = response?.data ?? response;
-
-// //         console.log("CURRENT INNINGS RESPONSE:", data);
-
-// //         if (Array.isArray(data)) {
-// //           const liveInnings = data.find(
-// //             (item) => String(item?.status).toUpperCase() === "LIVE",
-// //           );
-
-// //           inningsId = liveInnings?.id || data[data.length - 1]?.id;
-// //         } else {
-// //           inningsId = data?.id || data?.data?.id;
-// //         }
-// //       }
-
-// //       // --------------------------------------------------
-// //       // STILL NO ID
-// //       // --------------------------------------------------
-
-// //       if (!inningsId) {
-// //         throw new Error(
-// //           "No innings exists for this match. Start the match first.",
-// //         );
-// //       }
-
-// //       console.log("COMPLETING INNINGS ID:", inningsId);
-
-// //       // --------------------------------------------------
-// //       // COMPLETE BACKEND INNINGS
-// //       // --------------------------------------------------
-
-// //       const response = await inningsAPI.complete(Number(inningsId));
-
-// //       console.log("INNINGS COMPLETED:", response);
-
-// //       // --------------------------------------------------
-// //       // UPDATE FRONTEND
-// //       // --------------------------------------------------
-
-// //       setCurrentInningsId(Number(inningsId));
-
-// //       setInningsCompleted(true);
-
-// //       setLastAction("First innings completed. Start the second innings.");
-
-// //       setError("");
-// //     } catch (err) {
-// //       console.error("END INNINGS ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.response?.data ||
-// //           err?.message ||
-// //           "Unable to complete first innings.",
-// //       );
-// //     } finally {
-// //       setSaving(false);
-// //     }
-// //   };
-// //   /* =======================================================
-// //      FINAL MATCH RESULT
-// //   ======================================================= */
-
-// //   const getFinalMatchResult = (
-// //     finalRuns = score.runs,
-// //     finalWickets = score.wickets,
-// //   ) => {
-// //     const team1 = getTeamName(selectedMatch, 1);
-// //     const team2 = getTeamName(selectedMatch, 2);
-// //     const runs = Number(finalRuns || 0);
-// //     const wickets = Number(finalWickets || 0);
-// //     const target = Number(score.target || 0);
-// //     let firstScore =
-// //       firstInningsRuns !== null ? Number(firstInningsRuns) : null;
-
-// //     if (
-// //       firstScore === null &&
-// //       selectedMatch?.team1Score !== null &&
-// //       selectedMatch?.team1Score !== undefined
-// //     ) {
-// //       firstScore = Number(selectedMatch.team1Score);
-// //     }
-// //     if (firstScore === null && target > 0) firstScore = target - 1;
-
-// //     // Check a tie before the run/wicket win branches.
-// //     if (firstScore !== null && runs === firstScore) {
-// //       return {
-// //         winner: null,
-// //         winnerTeam: null,
-// //         result: "Match Tied",
-// //         firstInningsScore: firstScore,
-// //         secondInningsScore: runs,
-// //         resultType: "TIED",
-// //       };
-// //     }
-
-// //     if (target > 0 && runs >= target) {
-// //       return {
-// //         winner: team2,
-// //         winnerTeam: 2,
-// //         result: `${team2} won by ${Math.max(0, 10 - wickets)} wickets`,
-// //         firstInningsScore: firstScore,
-// //         secondInningsScore: runs,
-// //         resultType: "WON_BY_WICKETS",
-// //       };
-// //     }
-
-// //     if (firstScore !== null && target > 0 && runs < target) {
-// //       return {
-// //         winner: team1,
-// //         winnerTeam: 1,
-// //         result: `${team1} won by ${Math.max(0, firstScore - runs)} runs`,
-// //         firstInningsScore: firstScore,
-// //         secondInningsScore: runs,
-// //         resultType: "WON_BY_RUNS",
-// //       };
-// //     }
-
-// //     return {
-// //       winner: null,
-// //       winnerTeam: null,
-// //       result: "Match completed",
-// //       firstInningsScore: firstScore,
-// //       secondInningsScore: runs,
-// //       resultType: "COMPLETED",
-// //     };
-// //   };
-
-// //   const startSuperOver = async () => {
-// //     if (!canUpdate || !matchId || !selectedMatch) {
-// //       setError("You do not have permission or no match is selected.");
-// //       return;
-// //     }
-
-// //     const team1Id = getTeamId(selectedMatch, 1);
-// //     const team2Id = getTeamId(selectedMatch, 2);
-// //     if (!team1Id || !team2Id) {
-// //       setError("The selected match does not have both teams.");
-// //       return;
-// //     }
-
-// //     try {
-// //       setSaving(true);
-// //       setError("");
-// //       const newInningsNumber = superOverActive ? superOverInningsNumber + 1 : 3;
-// //       const pairIndex = Math.floor((newInningsNumber - 3) / 2);
-// //       const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-// //       const battingSide =
-// //         newInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-// //       const battingTeam = battingSide === 1 ? team1Id : team2Id;
-// //       const bowlingTeam = battingSide === 1 ? team2Id : team1Id;
-// //       const response = await inningsAPI.create({
-// //         matchId: Number(matchId),
-// //         inningsNumber: newInningsNumber,
-// //         battingTeamId: Number(battingTeam),
-// //         bowlingTeamId: Number(bowlingTeam),
-// //         target: 0,
-// //       });
-// //       const inningsData = normalizeResponse(response);
-// //       await scoreAPI.resetForNewInnings(Number(matchId));
-// //       await matchAPI.update(
-// //         matchId,
-// //         buildMatchUpdatePayload(selectedMatch, {
-// //           status: "LIVE",
-// //           result: null,
-// //         }),
-// //       );
-
-// //       setCurrentInningsId(inningsData?.id || null);
-// //       setSuperOverActive(true);
-// //       setSuperOverInningsNumber(newInningsNumber);
-// //       setSuperOverFirstRuns(null);
-// //       setScore({
-// //         ...emptyScore,
-// //         teamName: getTeamName(selectedMatch, battingSide),
-// //       });
-// //       setStrikerName("");
-// //       setNonStrikerName("");
-// //       setBowlerName("");
-// //       setNextBowlerName("");
-// //       setCurrentOverBalls([]);
-// //       setHistory([]);
-// //       setSelectedRuns(0);
-// //       setInningsCompleted(false);
-// //       setMatchCompleted(false);
-// //       setMatchResult(null);
-// //       setBowlerChangeRequired(false);
-// //       setSelectedMatch((previous) => ({
-// //         ...previous,
-// //         status: "LIVE",
-// //         result: null,
-// //       }));
-// //       setLastAction(
-// //         `Super Over ${pairIndex + 1} started. ${getTeamName(selectedMatch, battingSide)} batting first.`,
-// //       );
-// //     } catch (err) {
-// //       console.error("START SUPER OVER ERROR:", err);
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to start Super Over. Check that the backend supports innings 3 and 4.",
-// //       );
-// //     } finally {
-// //       setSaving(false);
-// //     }
-// //   };
-
-// //   const startSecondInnings = async () => {
-// //     if (!canUpdate) {
-// //       setError("You do not have permission.");
-// //       return;
-// //     }
-
-// //     const nextInningsNumber = superOverActive ? superOverInningsNumber + 1 : 2;
-// //     let battingSide = 2;
-// //     if (superOverActive) {
-// //       const pairIndex = Math.floor((nextInningsNumber - 3) / 2);
-// //       const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-// //       battingSide =
-// //         nextInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-// //     }
-// //     const bowlingSide = 3 - battingSide;
-// //     const battingTeamId = getTeamId(selectedMatch, battingSide);
-// //     const bowlingTeamId = getTeamId(selectedMatch, bowlingSide);
-
-// //     if (!matchId || !battingTeamId || !bowlingTeamId) {
-// //       setError("The selected match does not have both teams.");
-// //       return;
-// //     }
-
-// //     try {
-// //       setSaving(true);
-// //       setError("");
-
-// //       const firstRuns = Number(score.runs || 0);
-// //       if (superOverActive) setSuperOverFirstRuns(firstRuns);
-// //       else setFirstInningsRuns(firstRuns);
-
-// //       /*
-// //        * Avoid creating innings 2 twice.
-// //        * If innings 2 already exists, reuse it.
-// //        */
-// //       let existingSecondInnings = null;
-
-// //       try {
-// //         const allInningsResponse = await inningsAPI.getByMatch(Number(matchId));
-// //         const allInnings = normalizeResponse(allInningsResponse);
-// //         const inningsList = Array.isArray(allInnings)
-// //           ? allInnings
-// //           : allInnings?.data ||
-// //             allInnings?.content ||
-// //             allInnings?.innings ||
-// //             [];
-
-// //         existingSecondInnings =
-// //           inningsList.find(
-// //             (item) => Number(item?.inningsNumber) === nextInningsNumber,
-// //           ) || null;
-// //       } catch (checkError) {
-// //         console.log("No existing second innings found.");
-// //       }
-
-// //       let inningsData = existingSecondInnings;
-
-// //       if (!inningsData) {
-// //         const inningsResponse = await inningsAPI.create({
-// //           matchId: Number(matchId),
-// //           inningsNumber: nextInningsNumber,
-// //           battingTeamId: Number(battingTeamId),
-// //           bowlingTeamId: Number(bowlingTeamId),
-// //           target: firstRuns + 1,
-// //         });
-
-// //         inningsData = normalizeResponse(inningsResponse);
-// //       }
-
-// //       await scoreAPI.resetForNewInnings(Number(matchId));
-
-// //       setCurrentInningsId(inningsData?.id || null);
-
-// //       /*
-// //        * Reset only the second innings UI.
-// //        * Do not clear firstInningsRuns.
-// //        */
-// //       setScore({
-// //         ...emptyScore,
-// //         target: Number(
-// //           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
-// //         ),
-// //         teamName: getTeamName(selectedMatch, battingSide),
-// //       });
-
-// //       setStrikerName("");
-// //       setNonStrikerName("");
-// //       setBowlerName("");
-// //       setNextBowlerName("");
-
-// //       setCurrentOverBalls([]);
-// //       setHistory([]);
-// //       setSelectedRuns(0);
-
-// //       setInningsCompleted(false);
-// //       setMatchCompleted(false);
-// //       setMatchResult(null);
-// //       if (superOverActive) setSuperOverInningsNumber(nextInningsNumber);
-// //       setBowlerChangeRequired(false);
-
-// //       setLastAction(
-// //         `${superOverActive ? "Super Over: " : ""}${getTeamName(selectedMatch, battingSide)} batting. Target: ${Number(
-// //           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
-// //         )}.`,
-// //       );
-// //     } catch (err) {
-// //       console.error("START SECOND INNINGS ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to start second innings.",
-// //       );
-// //     } finally {
-// //       setSaving(false);
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      COMPLETE MATCH
-// //   ======================================================= */
-
-// //   const completeMatch = async () => {
-// //     if (!canUpdate) {
-// //       setError("You do not have permission.");
-// //       return;
-// //     }
-
-// //     if (!matchId || !selectedMatch) {
-// //       setError("Please select a match.");
-// //       return;
-// //     }
-
-// //     try {
-// //       setSaving(true);
-// //       setError("");
-
-// //       let result;
-// //       if (superOverActive) {
-// //         const firstSuperRuns = Number(superOverFirstRuns ?? 0);
-// //         const secondSuperRuns = Number(score.runs || 0);
-// //         if (firstSuperRuns === secondSuperRuns) {
-// //           result = {
-// //             winner: null,
-// //             winnerTeam: null,
-// //             result: "Super Over Tied — another Super Over is required",
-// //             firstInningsScore: Number(
-// //               selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-// //             ),
-// //             secondInningsScore: Number(
-// //               selectedMatch?.team2Score ?? score.runs ?? 0,
-// //             ),
-// //             resultType: "SUPER_OVER_TIED",
-// //           };
-// //         } else {
-// //           // The team batting first alternates for each new Super Over pair.
-// //           const superOverPairIndex = Math.floor(
-// //             (superOverInningsNumber - 3) / 2,
-// //           );
-// //           const firstBattingTeam = superOverPairIndex % 2 === 0 ? 1 : 2;
-// //           const secondBattingTeam = 3 - firstBattingTeam;
-// //           const winnerTeam =
-// //             firstSuperRuns > secondSuperRuns
-// //               ? firstBattingTeam
-// //               : secondBattingTeam;
-// //           const winner = getTeamName(selectedMatch, winnerTeam);
-// //           result = {
-// //             winner,
-// //             winnerTeam,
-// //             result: `${winner} won the Super Over`,
-// //             firstInningsScore: Number(
-// //               selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-// //             ),
-// //             secondInningsScore: Number(selectedMatch?.team2Score ?? 0),
-// //             resultType: "SUPER_OVER_WIN",
-// //           };
-// //         }
-// //       } else {
-// //         result = getFinalMatchResult(
-// //           Number(score.runs || 0),
-// //           Number(score.wickets || 0),
-// //         );
-// //       }
-
-// //       await matchAPI.update(
-// //         matchId,
-// //         buildMatchUpdatePayload(selectedMatch, {
-// //           status: "COMPLETED",
-// //           team1Score: superOverActive
-// //             ? selectedMatch?.team1Score
-// //             : result.firstInningsScore,
-// //           team2Score: superOverActive
-// //             ? selectedMatch?.team2Score
-// //             : result.secondInningsScore,
-// //           result: result.result,
-// //         }),
-// //       );
-
-// //       setMatchResult(result);
-// //       setMatchCompleted(true);
-// //       setInningsCompleted(true);
-
-// //       setSelectedMatch((previous) => ({
-// //         ...previous,
-// //         status: "COMPLETED",
-// //         team1Score: superOverActive
-// //           ? previous.team1Score
-// //           : result.firstInningsScore,
-// //         team2Score: superOverActive
-// //           ? previous.team2Score
-// //           : result.secondInningsScore,
-// //         result: result.result,
-// //         winner: result.winner,
-// //       }));
-
-// //       setLastAction(result.result);
-
-// //       await loadMatches();
-// //     } catch (err) {
-// //       console.error("COMPLETE MATCH ERROR:", err);
-
-// //       setError(
-// //         err?.response?.data?.message ||
-// //           err?.message ||
-// //           "Unable to complete match.",
-// //       );
-// //     } finally {
-// //       setSaving(false);
-// //     }
-// //   };
-
-// //   /* =======================================================
-// //      EXCEPTION PREVIEW
-// //   ======================================================= */
-
-// //   const getExceptionPreview = () => {
-// //     let totalRuns = 0;
-// //     let batsmanRuns = 0;
-// //     let label = "";
-// //     let legal = true;
-
-// //     if (exceptionType === "NO_BALL") {
-// //       batsmanRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = 1 + batsmanRuns;
-
-// //       legal = false;
-
-// //       if (exceptionWicket) {
-// //         label = "NB + W";
-// //       } else if (batsmanRuns > 0) {
-// //         label = `NB + ${batsmanRuns}`;
-// //       } else {
-// //         label = "NB";
-// //       }
-// //     }
-
-// //     if (exceptionType === "WIDE") {
-// //       const additionalWideRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = 1 + additionalWideRuns;
-
-// //       batsmanRuns = 0;
-
-// //       legal = false;
-
-// //       if (exceptionWicket) {
-// //         label = "WD + W";
-// //       } else if (additionalWideRuns > 0) {
-// //         label = `WD + ${additionalWideRuns}`;
-// //       } else {
-// //         label = "WD";
-// //       }
-// //     }
-
-// //     if (exceptionType === "LEGAL_WICKET") {
-// //       batsmanRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = batsmanRuns;
-
-// //       legal = true;
-
-// //       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
-// //     }
-
-// //     if (exceptionType === "RUN_OUT") {
-// //       batsmanRuns = Number(exceptionRuns || 0);
-
-// //       totalRuns = batsmanRuns;
-
-// //       legal = true;
-
-// //       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
-// //     }
-
-// //     return {
-// //       totalRuns,
-// //       batsmanRuns,
-// //       label,
-// //       legal,
-// //       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-// //     };
-// //   };
-
-// //   const exceptionPreview = getExceptionPreview();
-
-// //   /* =======================================================
-// //      RENDER
-// //   ======================================================= */
-
-// //   return (
-// //     <div className="scoreboard-page">
-// //       {/* ===================================================
-// //           TOP HEADER
-// //       =================================================== */}
-
-// //       <header className="scoreboard-header">
-// //         <div className="header-left">
-// //           <button
-// //             className="back-button"
-// //             onClick={() => navigate("/dashboard")}
-// //           >
-// //             <ArrowLeft size={18} />
-// //             Dashboard
-// //           </button>
-
-// //           <div className="page-brand">
-// //             <div className="brand-icon">
-// //               <Trophy size={21} />
-// //             </div>
-
-// //             <div>
-// //               <h1>Live Scoreboard</h1>
-// //               <p>Cricket Command Center</p>
-// //             </div>
-// //           </div>
-// //         </div>
-
-// //         <div className="header-right">
-// //           <div className="role-badge">
-// //             <ShieldAlert size={15} />
-// //             {getStoredRole() || "VIEWER"}
-// //           </div>
-// //         </div>
-// //       </header>
-
-// //       {/* ===================================================
-// //           MAIN
-// //       =================================================== */}
-
-// //       <main className="scoreboard-content">
-// //         {/* ERROR */}
-
-// //         {error && (
-// //           <div className="error-banner">
-// //             <ShieldAlert size={19} />
-
-// //             <span>{error}</span>
-
-// //             <button onClick={() => setError("")}>
-// //               <X size={17} />
-// //             </button>
-// //           </div>
-// //         )}
-
-// //         {/* =================================================
-// //             MATCH SELECTOR
-// //         ================================================= */}
-
-// //         <section className="match-selector-card">
-// //           <div className="section-heading">
-// //             <div>
-// //               <span className="eyebrow">MATCH CENTER</span>
-
-// //               <h2>Select Match</h2>
-
-// //               <p>Choose a scheduled or live match to manage its scoreboard.</p>
-// //             </div>
-
-// //             <div className="live-indicator">
-// //               <span />
-// //               LIVE SCORING
-// //             </div>
-// //           </div>
-
-// //           <div className="match-select-wrapper">
-// //             <select
-// //               value={selectedTournamentId}
-// //               onChange={(event) => setSelectedTournamentId(event.target.value)}
-// //             >
-// //               <option value="">Select a tournament...</option>
-
-// //               {tournaments.map((tournament) => (
-// //                 <option key={tournament.id} value={tournament.id}>
-// //                   {getTournamentName(tournament)}
-// //                 </option>
-// //               ))}
-// //             </select>
-
-// //             <ChevronDown size={18} />
-// //           </div>
-
-// //           <div className="match-select-wrapper">
-// //             <select
-// //               value={matchId}
-// //               onChange={handleMatchSelect}
-// //               disabled={!selectedTournamentId || loading}
-// //             >
-// //               <option value="">
-// //                 {!selectedTournamentId
-// //                   ? "Select tournament first"
-// //                   : loading
-// //                     ? "Loading matches..."
-// //                     : "Select a match..."}
-// //               </option>
-
-// //               {selectedTournamentId &&
-// //                 matches.map((match) => (
-// //                   <option key={getMatchId(match)} value={getMatchId(match)}>
-// //                     {getMatchName(match)}{" "}
-// //                     {getMatchStatus(match) ? `— ${getMatchStatus(match)}` : ""}
-// //                   </option>
-// //                 ))}
-// //             </select>
-
-// //             <ChevronDown size={18} />
-// //           </div>
-
-// //           {!selectedTournamentId && (
-// //             <div className="selection-required-message">
-// //               <Trophy size={18} />
-
-// //               <div>
-// //                 <strong>Select a tournament first</strong>
-// //                 <span>Choose a tournament to load its matches.</span>
-// //               </div>
-// //             </div>
-// //           )}
-
-// //           {selectedTournamentId && matches.length === 0 && !loading && (
-// //             <p>No matches have been created for this tournament.</p>
-// //           )}
-// //         </section>
-
-// //         {/* =================================================
-// //             NO MATCH
-// //         ================================================= */}
-
-// //         {!selectedMatch && (
-// //           <section className="empty-scoreboard-card">
-// //             <div className="empty-icon">
-// //               <CircleDot size={40} />
-// //             </div>
-
-// //             <h2>No Match Selected</h2>
-
-// //             <p>Select a match above to open the live scoring center.</p>
-// //           </section>
-// //         )}
-
-// //         {/* =================================================
-// //             START MATCH
-// //         ================================================= */}
-
-// //         {selectedMatch &&
-// //           !matchCompleted &&
-// //           getMatchStatus(selectedMatch) !== "LIVE" &&
-// //           !score.runs &&
-// //           !inningsCompleted && (
-// //             <section className="start-match-card">
-// //               <div className="start-match-icon">
-// //                 <Play size={30} />
-// //               </div>
-
-// //               <div className="start-match-content">
-// //                 <span className="eyebrow">MATCH READY</span>
-
-// //                 <h2>
-// //                   {getTeamName(selectedMatch, 1)}
-// //                   <span> vs </span>
-// //                   {getTeamName(selectedMatch, 2)}
-// //                 </h2>
-
-// //                 <p>Start the match to begin live scoring.</p>
-// //               </div>
-
-// //               {canUpdate && (
-// //                 <button
-// //                   className="primary-action-button"
-// //                   onClick={handleStartMatch}
-// //                   disabled={saving}
-// //                 >
-// //                   <Play size={17} />
-// //                   Start Match
-// //                 </button>
-// //               )}
-// //             </section>
-// //           )}
-
-// //         {/* =================================================
-// //             LIVE / COMPLETED SCORECARD
-// //         ================================================= */}
-
-// //         {selectedMatch &&
-// //           (getMatchStatus(selectedMatch) === "LIVE" ||
-// //             getMatchStatus(selectedMatch) === "COMPLETED" ||
-// //             score.runs > 0 ||
-// //             inningsCompleted ||
-// //             matchCompleted) && (
-// //             <>
-// //               {/* =================================================
-// //                   MATCH COMPLETED RESULT
-// //               ================================================= */}
-
-// //               {matchCompleted && (
-// //                 <section className="completed-result-banner">
-// //                   <div className="completed-result-icon">
-// //                     <Trophy size={28} />
-// //                   </div>
-
-// //                   <div className="completed-result-content">
-// //                     <span className="completed-result-label">
-// //                       MATCH COMPLETED
-// //                     </span>
-
-// //                     <h2>{matchResult?.winner || "Match Tied"}</h2>
-
-// //                     <p>{matchResult?.result || "Match completed"}</p>
-// //                   </div>
-
-// //                   <button
-// //                     className="secondary-action-button"
-// //                     onClick={handleAnotherMatch}
-// //                   >
-// //                     <RotateCcw size={16} />
-// //                     Another Match
-// //                   </button>
-// //                 </section>
-// //               )}
-
-// //               {matchCompleted &&
-// //                 matchResult?.resultType === "TIED" &&
-// //                 !superOverActive && (
-// //                   <section className="match-controls-card">
-// //                     <p>
-// //                       The match is tied. Start a Super Over to decide the
-// //                       winner.
-// //                     </p>
-// //                     <button
-// //                       className="primary-action-button"
-// //                       onClick={startSuperOver}
-// //                       disabled={saving}
-// //                     >
-// //                       <Zap size={16} /> Start Super Over
-// //                     </button>
-// //                   </section>
-// //                 )}
-
-// //               {matchCompleted &&
-// //                 matchResult?.resultType === "SUPER_OVER_TIED" && (
-// //                   <section className="match-controls-card">
-// //                     <p>
-// //                       The Super Over is tied. Start another Super Over to decide
-// //                       the winner.
-// //                     </p>
-// //                     <button
-// //                       className="primary-action-button"
-// //                       onClick={startSuperOver}
-// //                       disabled={saving}
-// //                     >
-// //                       <Zap size={16} /> Start Another Super Over
-// //                     </button>
-// //                   </section>
-// //                 )}
-
-// //               {matchCompleted && matchResult && (
-// //                 <section className="final-score-card">
-// //                   <div className="final-score-team">
-// //                     <span>{getTeamName(selectedMatch, 1)}</span>
-
-// //                     <strong>{matchResult.firstInningsScore ?? "—"}</strong>
-// //                   </div>
-
-// //                   <div className="final-score-vs">VS</div>
-
-// //                   <div className="final-score-team">
-// //                     <span>{getTeamName(selectedMatch, 2)}</span>
-
-// //                     <strong>{matchResult.secondInningsScore ?? "—"}</strong>
-// //                   </div>
-// //                 </section>
-// //               )}
-
-// //               {/* SCORE HERO */}
-
-// //               <section className="score-hero">
-// //                 <div className="score-hero-top">
-// //                   <div>
-// //                     <span className="eyebrow">
-// //                       {superOverActive ? "SUPER OVER · " : ""}
-// //                       {score.teamName || getTeamName(selectedMatch, 1)}
-// //                     </span>
-
-// //                     <h2>
-// //                       {score.runs}
-// //                       <span>/</span>
-// //                       {score.wickets}
-// //                     </h2>
-
-// //                     <p>{score.overs} overs</p>
-// //                   </div>
-
-// //                   <div className="target-box">
-// //                     <span>TARGET</span>
-
-// //                     <strong>{score.target || "—"}</strong>
-// //                   </div>
-// //                 </div>
-
-// //                 <div className="score-meta">
-// //                   <div>
-// //                     <Clock3 size={15} />
-// //                     {score.overs} Overs
-// //                   </div>
-
-// //                   <div>
-// //                     <Zap size={15} />
-// //                     {score.balls} Legal Balls
-// //                   </div>
-
-// //                   <div>
-// //                     <Flag size={15} />
-// //                     {score.wickets} Wickets
-// //                   </div>
-// //                 </div>
-// //               </section>
-
-// //               {/* LAST ACTION */}
-
-// //               {lastAction && (
-// //                 <div className="last-action">
-// //                   <Zap size={17} />
-
-// //                   <span>{lastAction}</span>
-// //                 </div>
-// //               )}
-
-// //               {/* =================================================
-// //                   NEW BOWLER
-// //               ================================================= */}
-
-// //               {bowlerChangeRequired && (
-// //                 <section className="new-bowler-card">
-// //                   <div className="new-bowler-icon">
-// //                     <Users size={23} />
-// //                   </div>
-
-// //                   <div className="new-bowler-text">
-// //                     <span className="eyebrow">OVER COMPLETED</span>
-
-// //                     <h3>Enter New Bowler</h3>
-
-// //                     <p>The next legal delivery requires a new bowler.</p>
-// //                   </div>
-
-// //                   <div className="new-bowler-form">
-// //                     <select
-// //                       value={nextBowlerName}
-// //                       onChange={(e) => setNextBowlerName(e.target.value)}
-// //                       disabled={
-// //                         playersLoading || bowlingTeamPlayers.length === 0
-// //                       }
-// //                     >
-// //                       <option value="">
-// //                         {playersLoading
-// //                           ? "Loading bowlers..."
-// //                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
-// //                       </option>
-// //                       {bowlingTeamPlayers.map((player) => (
-// //                         <option key={player.id} value={player.name}>
-// //                           {player.name}
-// //                         </option>
-// //                       ))}
-// //                     </select>
-
-// //                     <button onClick={changeBowler} disabled={saving}>
-// //                       Save Bowler
-// //                     </button>
-// //                   </div>
-// //                 </section>
-// //               )}
-
-// //               {/* =================================================
-// //                   PLAYERS
-// //               ================================================= */}
-
-// //               <section className="players-grid">
-// //                 {/* STRIKER */}
-
-// //                 <div className="player-card striker-card">
-// //                   <div className="player-card-header">
-// //                     <span className="player-role">STRIKER</span>
-
-// //                     <div className="batting-dot" />
-// //                   </div>
-
-// //                   <div className="player-name">
-// //                     <User size={18} />
-
-// //                     <select
-// //                       value={strikerName}
-// //                       onChange={(e) => setStrikerName(e.target.value)}
-// //                       disabled={!canUpdate || matchCompleted || playersLoading}
-// //                     >
-// //                       <option value="">
-// //                         {playersLoading
-// //                           ? "Loading players..."
-// //                           : `Select striker (${battingTeamNameForPlayers || "batting team"})`}
-// //                       </option>
-// //                       {battingTeamPlayers.map((player) => (
-// //                         <option key={player.id} value={player.name}>
-// //                           {player.name}
-// //                         </option>
-// //                       ))}
-// //                     </select>
-// //                   </div>
-
-// //                   <div className="player-stat">
-// //                     <strong>{score.striker?.runs || 0}</strong>
-
-// //                     <span>({score.striker?.balls || 0})</span>
-// //                   </div>
-
-// //                   <div className="player-mini-stats">
-// //                     <span>
-// //                       4s <strong>{score.striker?.fours || 0}</strong>
-// //                     </span>
-
-// //                     <span>
-// //                       6s <strong>{score.striker?.sixes || 0}</strong>
-// //                     </span>
-// //                   </div>
-// //                 </div>
-
-// //                 {/* NON STRIKER */}
-
-// //                 <div className="player-card">
-// //                   <div className="player-card-header">
-// //                     <span className="player-role">NON-STRIKER</span>
-// //                   </div>
-
-// //                   <div className="player-name">
-// //                     <User size={18} />
-
-// //                     <select
-// //                       value={nonStrikerName}
-// //                       onChange={(e) => setNonStrikerName(e.target.value)}
-// //                       disabled={!canUpdate || matchCompleted || playersLoading}
-// //                     >
-// //                       <option value="">
-// //                         {playersLoading
-// //                           ? "Loading players..."
-// //                           : `Select non-striker (${battingTeamNameForPlayers || "batting team"})`}
-// //                       </option>
-// //                       {battingTeamPlayers
-// //                         .filter((player) => player.name !== strikerName)
-// //                         .map((player) => (
-// //                           <option key={player.id} value={player.name}>
-// //                             {player.name}
-// //                           </option>
-// //                         ))}
-// //                     </select>
-// //                   </div>
-
-// //                   <div className="player-stat">
-// //                     <strong>{score.nonStriker?.runs || 0}</strong>
-
-// //                     <span>({score.nonStriker?.balls || 0})</span>
-// //                   </div>
-
-// //                   <div className="player-mini-stats">
-// //                     <span>
-// //                       4s <strong>{score.nonStriker?.fours || 0}</strong>
-// //                     </span>
-
-// //                     <span>
-// //                       6s <strong>{score.nonStriker?.sixes || 0}</strong>
-// //                     </span>
-// //                   </div>
-// //                 </div>
-
-// //                 {/* BOWLER */}
-
-// //                 <div className="player-card bowler-card">
-// //                   <div className="player-card-header">
-// //                     <span className="player-role">BOWLER</span>
-// //                   </div>
-
-// //                   <div className="player-name">
-// //                     <User size={18} />
-
-// //                     <select
-// //                       value={bowlerName}
-// //                       onChange={(e) => setBowlerName(e.target.value)}
-// //                       disabled={!canUpdate || matchCompleted || playersLoading}
-// //                     >
-// //                       <option value="">
-// //                         {playersLoading
-// //                           ? "Loading bowlers..."
-// //                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
-// //                       </option>
-// //                       {bowlingTeamPlayers.map((player) => (
-// //                         <option key={player.id} value={player.name}>
-// //                           {player.name}
-// //                         </option>
-// //                       ))}
-// //                     </select>
-// //                   </div>
-
-// //                   <div className="bowler-stat-line">
-// //                     <strong>{score.bowler?.runs || 0}</strong>
-
-// //                     <span>runs</span>
-
-// //                     <strong>{score.bowler?.wickets || 0}</strong>
-
-// //                     <span>wickets</span>
-// //                   </div>
-
-// //                   <div className="bowler-final-overs">
-// //                     <strong>{formatOvers(score.bowler?.balls || 0)}</strong>
-
-// //                     <span>overs</span>
-// //                   </div>
-// //                 </div>
-// //               </section>
-
-// //               {/* =================================================
-// //                   SCORING
-// //               ================================================= */}
-
-// //               {canUpdate && !matchCompleted && (
-// //                 <section className="scoring-card">
-// //                   <div className="scoring-header">
-// //                     <div>
-// //                       <span className="eyebrow">LIVE SCORING</span>
-
-// //                       <h3>Record Delivery</h3>
-// //                     </div>
-
-// //                     <div className="selected-run">
-// //                       Selected <strong>{selectedRuns}</strong>
-// //                     </div>
-// //                   </div>
-
-// //                   {/* RUNS */}
-
-// //                   <div className="run-buttons">
-// //                     <button onClick={handleDotBall} className="run-button dot">
-// //                       0
-// //                     </button>
-
-// //                     {[1, 2, 3, 4, 6].map((run) => (
-// //                       <button
-// //                         key={run}
-// //                         onClick={() => handleRuns(run)}
-// //                         className={`run-button ${
-// //                           run === 4 ? "four" : run === 6 ? "six" : ""
-// //                         }`}
-// //                       >
-// //                         {run}
-// //                       </button>
-// //                     ))}
-// //                   </div>
-
-// //                   {/* SIMPLE SPECIALS */}
-
-// //                   <div className="special-buttons">
-// //                     <button
-// //                       className="special-button wide"
-// //                       onClick={handleWide}
-// //                     >
-// //                       WD
-// //                     </button>
-
-// //                     <button
-// //                       className="special-button no-ball"
-// //                       onClick={handleNoBall}
-// //                     >
-// //                       NB
-// //                     </button>
-
-// //                     <button
-// //                       className="special-button wicket"
-// //                       onClick={handleWicket}
-// //                     >
-// //                       WICKET
-// //                     </button>
-// //                   </div>
-
-// //                   {/* =================================================
-// //                       MANUAL EXCEPTION
-// //                   ================================================= */}
-
-// //                   <div className="manual-exception-wrapper">
-// //                     <button
-// //                       className="manual-exception-toggle"
-// //                       onClick={() => setShowExceptionPanel((prev) => !prev)}
-// //                     >
-// //                       <ShieldAlert size={18} />
-
-// //                       <span>Manual Exception Scoring</span>
-
-// //                       <ChevronDown
-// //                         size={18}
-// //                         className={showExceptionPanel ? "rotate" : ""}
-// //                       />
-// //                     </button>
-
-// //                     {showExceptionPanel && (
-// //                       <div className="manual-exception-panel">
-// //                         <div className="exception-header">
-// //                           <div>
-// //                             <span className="eyebrow">ADVANCED SCORING</span>
-
-// //                             <h4>Manual Exception</h4>
-
-// //                             <p>
-// //                               Record unusual delivery combinations manually.
-// //                             </p>
-// //                           </div>
-// //                         </div>
-
-// //                         {/* QUICK OPTIONS */}
-
-// //                         <div className="exception-section">
-// //                           <label>QUICK EXCEPTIONS</label>
-
-// //                           <div className="exception-quick-grid">
-// //                             <button
-// //                               onClick={() => applyQuickException("NB_W")}
-// //                               className="quick-exception danger"
-// //                             >
-// //                               NB + W
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("NB_4")}
-// //                               className="quick-exception"
-// //                             >
-// //                               NB + 4
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("NB_6")}
-// //                               className="quick-exception"
-// //                             >
-// //                               NB + 6
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("WD_W")}
-// //                               className="quick-exception danger"
-// //                             >
-// //                               WD + W
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("WD_4")}
-// //                               className="quick-exception"
-// //                             >
-// //                               WD + 4
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("WD_6")}
-// //                               className="quick-exception"
-// //                             >
-// //                               WD + 6
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("1_W")}
-// //                               className="quick-exception runout"
-// //                             >
-// //                               1 + W
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("2_W")}
-// //                               className="quick-exception runout"
-// //                             >
-// //                               2 + W
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("3_W")}
-// //                               className="quick-exception runout"
-// //                             >
-// //                               3 + W
-// //                             </button>
-
-// //                             <button
-// //                               onClick={() => applyQuickException("W")}
-// //                               className="quick-exception danger"
-// //                             >
-// //                               WICKET
-// //                             </button>
-// //                           </div>
-// //                         </div>
-
-// //                         {/* CUSTOM */}
-
-// //                         <div className="exception-section">
-// //                           <label>CUSTOM DELIVERY</label>
-
-// //                           <div className="exception-input-grid">
-// //                             <div className="exception-field">
-// //                               <span>Delivery Type</span>
-
-// //                               <select
-// //                                 value={exceptionType}
-// //                                 onChange={(e) =>
-// //                                   setExceptionType(e.target.value)
-// //                                 }
-// //                               >
-// //                                 <option value="NO_BALL">No Ball</option>
-
-// //                                 <option value="WIDE">Wide</option>
-
-// //                                 <option value="LEGAL_WICKET">
-// //                                   Legal Ball + Wicket
-// //                                 </option>
-
-// //                                 <option value="RUN_OUT">Run Out</option>
-// //                               </select>
-// //                             </div>
-
-// //                             <div className="exception-field">
-// //                               <span>
-// //                                 {exceptionType === "WIDE"
-// //                                   ? "Additional Wide Runs"
-// //                                   : "Batsman Runs"}
-// //                               </span>
-
-// //                               <input
-// //                                 type="number"
-// //                                 min="0"
-// //                                 max="6"
-// //                                 value={exceptionRuns}
-// //                                 onChange={(e) =>
-// //                                   setExceptionRuns(Number(e.target.value))
-// //                                 }
-// //                               />
-// //                             </div>
-// //                           </div>
-
-// //                           {exceptionType !== "RUN_OUT" && (
-// //                             <label className="exception-checkbox">
-// //                               <input
-// //                                 type="checkbox"
-// //                                 checked={exceptionWicket}
-// //                                 onChange={(e) =>
-// //                                   setExceptionWicket(e.target.checked)
-// //                                 }
-// //                               />
-
-// //                               <span>Wicket on this delivery</span>
-// //                             </label>
-// //                           )}
-
-// //                           {(exceptionWicket || exceptionType === "RUN_OUT") && (
-// //                             <div className="exception-field wicket-type-field">
-// //                               <span>Wicket Type</span>
-
-// //                               <select
-// //                                 value={exceptionWicketType}
-// //                                 onChange={(e) =>
-// //                                   setExceptionWicketType(e.target.value)
-// //                                 }
-// //                               >
-// //                                 <option value="RUN_OUT">Run Out</option>
-
-// //                                 <option value="STUMPED">Stumped</option>
-
-// //                                 <option value="CAUGHT">Caught</option>
-
-// //                                 <option value="BOWLED">Bowled</option>
-
-// //                                 <option value="LBW">LBW</option>
-
-// //                                 <option value="HIT_WICKET">Hit Wicket</option>
-
-// //                                 <option value="OTHER">Other</option>
-// //                               </select>
-// //                             </div>
-// //                           )}
-
-// //                           <div className="exception-field">
-// //                             <span>Description</span>
-
-// //                             <input
-// //                               type="text"
-// //                               value={exceptionDescription}
-// //                               onChange={(e) =>
-// //                                 setExceptionDescription(e.target.value)
-// //                               }
-// //                               placeholder="Optional note..."
-// //                             />
-// //                           </div>
-// //                         </div>
-
-// //                         {/* PREVIEW */}
-
-// //                         <div className="exception-preview">
-// //                           <div>
-// //                             <span>BALL DISPLAY</span>
-
-// //                             <strong>{exceptionPreview.label}</strong>
-// //                           </div>
-
-// //                           <div>
-// //                             <span>TEAM RUNS</span>
-
-// //                             <strong>+{exceptionPreview.totalRuns}</strong>
-// //                           </div>
-
-// //                           <div>
-// //                             <span>BATSMAN RUNS</span>
-
-// //                             <strong>+{exceptionPreview.batsmanRuns}</strong>
-// //                           </div>
-
-// //                           <div>
-// //                             <span>BALL</span>
-
-// //                             <strong>
-// //                               {exceptionPreview.legal ? "LEGAL" : "ILLEGAL"}
-// //                             </strong>
-// //                           </div>
-// //                         </div>
-
-// //                         <button
-// //                           className="record-exception-button"
-// //                           onClick={recordManualException}
-// //                           disabled={saving}
-// //                         >
-// //                           <Save size={17} />
-// //                           Record Exception
-// //                         </button>
-// //                       </div>
-// //                     )}
-// //                   </div>
-// //                 </section>
-// //               )}
-
-// //               {/* =================================================
-// //                   HISTORY
-// //               ================================================= */}
-
-// //               <section className="history-card">
-// //                 <div className="history-header">
-// //                   <div>
-// //                     <span className="eyebrow">DELIVERY HISTORY</span>
-
-// //                     <h3>Recent Balls</h3>
-// //                   </div>
-
-// //                   <History size={20} />
-// //                 </div>
-
-// //                 {history.length === 0 ? (
-// //                   <div className="empty-history">No deliveries recorded.</div>
-// //                 ) : (
-// //                   <div className="history-list">
-// //                     {history
-// //                       .slice(-12)
-// //                       .reverse()
-// //                       .map((ball) => (
-// //                         <div key={ball.id} className="history-row">
-// //                           <div className="history-ball">{ball.label}</div>
-
-// //                           <div className="history-info">
-// //                             <strong>{ball.striker || "Striker"}</strong>
-
-// //                             <span>{ball.timestamp}</span>
-// //                           </div>
-
-// //                           <div className="history-runs">+{ball.teamRuns}</div>
-// //                         </div>
-// //                       ))}
-// //                   </div>
-// //                 )}
-
-// //                 {canUpdate && !matchCompleted && history.length > 0 && (
-// //                   <button
-// //                     className="undo-button"
-// //                     onClick={undoLastBall}
-// //                     disabled={saving}
-// //                   >
-// //                     <RotateCcw size={16} />
-// //                     Undo Last Ball
-// //                   </button>
-// //                 )}
-// //               </section>
-
-// //               {/* =================================================
-// //                   INNINGS CONTROLS
-// //               ================================================= */}
-
-// //               {canUpdate && !matchCompleted && (
-// //                 <section className="match-controls-card">
-// //                   <button
-// //                     className="secondary-action-button"
-// //                     onClick={endFirstInnings}
-// //                     disabled={saving || inningsCompleted}
-// //                   >
-// //                     <Flag size={16} />
-// //                     {superOverActive
-// //                       ? `End Super Over Innings ${superOverInningsNumber % 2 === 1 ? "1" : "2"}`
-// //                       : "End First Innings"}
-// //                   </button>
-
-// //                   {inningsCompleted && !matchCompleted && (
-// //                     <button
-// //                       className="primary-action-button"
-// //                       onClick={startSecondInnings}
-// //                       disabled={saving}
-// //                     >
-// //                       <Play size={16} />
-// //                       {superOverActive
-// //                         ? "Start Super Over Innings 2"
-// //                         : "Start Second Innings"}
-// //                     </button>
-// //                   )}
-
-// //                   <button
-// //                     className="complete-button"
-// //                     onClick={completeMatch}
-// //                     disabled={saving || matchCompleted}
-// //                   >
-// //                     <Trophy size={16} />
-// //                     Complete Match
-// //                   </button>
-// //                 </section>
-// //               )}
-// //             </>
-// //           )}
-// //       </main>
-// //       <MatchScorecard
-// //         history={history}
-// //         score={score}
-// //         selectedMatch={selectedMatch}
-// //         strikerName={strikerName}
-// //         nonStrikerName={nonStrikerName}
-// //       />
-
-// //       {/* =================================================
-// //                   CURRENT OVER
-// //               ================================================= */}
-
-// //       <section className="current-over-card">
-// //         <div className="current-over-header">
-// //           <div>
-// //             <span className="eyebrow">BALL BY BALL</span>
-
-// //             <h3>Current Over</h3>
-// //           </div>
-
-// //           <div className="over-number">
-// //             Over{" "}
-// //             {Math.floor(Number(score.balls || 0) / 6) +
-// //               (Number(score.balls || 0) % 6 === 0 ? 0 : 1)}
-// //           </div>
-// //         </div>
-
-// //         <div className="current-over-balls">
-// //           {currentOverBalls.length === 0 && (
-// //             <div className="empty-over">No deliveries recorded yet</div>
-// //           )}
-
-// //           {currentOverBalls.map((ball) => (
-// //             <div
-// //               key={ball.id}
-// //               className={`ball-result ${
-// //                 ball.wicket ? "ball-wicket" : ""
-// //               } ${!ball.legalBall ? "ball-extra" : ""}`}
-// //               title={ball.description || ball.label}
-// //             >
-// //               <strong>{ball.label}</strong>
-
-// //               {ball.wicket && <span className="ball-wicket-mark">W</span>}
-// //             </div>
-// //           ))}
-// //         </div>
-
-// //         <div className="over-legend">
-// //           <span>
-// //             <i className="legend-dot legal" />
-// //             Legal
-// //           </span>
-
-// //           <span>
-// //             <i className="legend-dot extra" />
-// //             Extra
-// //           </span>
-
-// //           <span>
-// //             <i className="legend-dot wicket" />
-// //             Wicket
-// //           </span>
-// //         </div>
-// //       </section>
-
-// //       {/* =====================================================
-// //           LOADING
-// //       ===================================================== */}
-
-// //       {(loading || saving) && (
-// //         <div className="loading-overlay">
-// //           <div className="loading-card">
-// //             <div className="loading-spinner" />
-
-// //             <strong>
-// //               {saving ? "Saving score..." : "Loading scoreboard..."}
-// //             </strong>
-
-// //             <span>Please wait</span>
-// //           </div>
-// //         </div>
-// //       )}
-// //       <style>
-// //         {`
-// // /* =========================================================
-// //    CRICKET COMMAND CENTER
-// //    PREMIUM SCOREBOARD UI
-// // ========================================================= */
-
-// // :root {
-// //   --sb-bg: #070a10;
-// //   --sb-bg-2: #0b1018;
-// //   --sb-card: rgba(15, 21, 31, 0.88);
-// //   --sb-card-2: rgba(20, 27, 39, 0.94);
-// //   --sb-border: rgba(255, 255, 255, 0.09);
-// //   --sb-border-light: rgba(255, 255, 255, 0.14);
-
-// //   --sb-text: #f8fafc;
-// //   --sb-muted: #8d99aa;
-// //   --sb-soft: #b6c0cf;
-
-// //   --sb-green: #22c55e;
-// //   --sb-green-2: #16a34a;
-// //   --sb-green-soft: rgba(34, 197, 94, 0.14);
-
-// //   --sb-blue: #38bdf8;
-// //   --sb-blue-soft: rgba(56, 189, 248, 0.14);
-
-// //   --sb-yellow: #facc15;
-// //   --sb-yellow-soft: rgba(250, 204, 21, 0.14);
-
-// //   --sb-red: #ef4444;
-// //   --sb-red-soft: rgba(239, 68, 68, 0.14);
-
-// //   --sb-purple: #a78bfa;
-// //   --sb-purple-soft: rgba(167, 139, 250, 0.14);
-
-// //   --sb-shadow:
-// //     0 25px 70px rgba(0, 0, 0, 0.38),
-// //     0 5px 20px rgba(0, 0, 0, 0.2);
-
-// //   --sb-radius: 22px;
-// // }
-
-// // /* =========================================
-// //    MATCH SCORECARD
-// // ========================================= */
-
-// // .match-scorecard {
-// //   width: 100%;
-// //   margin-bottom: 24px;
-// //   padding: 24px;
-// //   background: linear-gradient(145deg, #17212b, #101820);
-// //   border: 1px solid rgba(255, 255, 255, 0.08);
-// //   border-radius: 18px;
-// //   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-// //   color: #f1f5f9;
-// //   box-sizing: border-box;
-// // }
-
-// // /* =========================================
-// //    CURRENT OVER CARD
-// // ========================================= */
-
-// // .current-over-card {
-// //   width: 100%;
-// //   margin: 22px 0;
-// //   padding: 24px;
-// //   background: linear-gradient(145deg, #17212b, #101820);
-// //   border: 1px solid rgba(255, 255, 255, 0.09);
-// //   border-radius: 18px;
-// //   color: #f1f5f9;
-// //   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-// //   box-sizing: border-box;
-// //   transition: border-color 0.25s ease,
-// //               transform 0.25s ease;
-// // }
-
-// // .current-over-card:hover {
-// //   border-color: rgba(34, 197, 94, 0.35);
-// // }
-
-// // .current-over-header {
-// //   display: flex;
-// //   justify-content: space-between;
-// //   align-items: center;
-// //   gap: 16px;
-// //   margin-bottom: 24px;
-// // }
-
-// // .current-over-header .eyebrow {
-// //   display: inline-block;
-// //   margin-bottom: 7px;
-// //   color: #22c55e;
-// //   font-size: 11px;
-// //   font-weight: 800;
-// //   letter-spacing: 2px;
-// //   text-transform: uppercase;
-// // }
-
-// // .current-over-header h3 {
-// //   margin: 0;
-// //   color: #ffffff;
-// //   font-size: 23px;
-// //   font-weight: 750;
-// //   letter-spacing: -0.5px;
-// // }
-
-// // /* Over number badge */
-
-// // .over-number {
-// //   flex-shrink: 0;
-// //   padding: 10px 16px;
-// //   background: rgba(34, 197, 94, 0.12);
-// //   border: 1px solid rgba(34, 197, 94, 0.3);
-// //   border-radius: 10px;
-// //   color: #4ade80;
-// //   font-size: 13px;
-// //   font-weight: 750;
-// // }
-
-// // /* =========================================
-// //    BALL-BY-BALL RESULTS
-// // ========================================= */
-
-// // .current-over-balls {
-// //   display: flex;
-// //   align-items: center;
-// //   flex-wrap: wrap;
-// //   gap: 14px;
-// //   min-height: 68px;
-// //   padding: 18px;
-// //   background: rgba(0, 0, 0, 0.18);
-// //   border: 1px solid rgba(255, 255, 255, 0.06);
-// //   border-radius: 14px;
-// // }
-
-// // .ball-result {
-// //   position: relative;
-// //   display: flex;
-// //   justify-content: center;
-// //   align-items: center;
-// //   width: 48px;
-// //   height: 48px;
-// //   flex-shrink: 0;
-// //   background: #263544;
-// //   border: 1px solid rgba(255, 255, 255, 0.12);
-// //   border-radius: 50%;
-// //   color: #f8fafc;
-// //   font-size: 15px;
-// //   font-weight: 800;
-// //   box-sizing: border-box;
-// //   transition: transform 0.2s ease,
-// //               box-shadow 0.2s ease;
-// // }
-
-// // .ball-result:hover {
-// //   transform: translateY(-3px);
-// //   box-shadow: 0 5px 14px rgba(0, 0, 0, 0.25);
-// // }
-
-// // /* Wicket ball */
-
-// // .ball-result.ball-wicket {
-// //   background: #dc2626;
-// //   border-color: #f87171;
-// //   color: #ffffff;
-// //   box-shadow: 0 0 12px rgba(239, 68, 68, 0.2);
-// // }
-
-// // /* Extra delivery */
-
-// // .ball-result.ball-extra {
-// //   border: 2px dashed #f59e0b;
-// //   color: #fcd34d;
-// // }
-
-// // /* Wicket marker */
-
-// // .ball-wicket-mark {
-// //   position: absolute;
-// //   top: -8px;
-// //   right: -7px;
-// //   display: flex;
-// //   justify-content: center;
-// //   align-items: center;
-// //   width: 20px;
-// //   height: 20px;
-// //   background: #ffffff;
-// //   border: 2px solid #dc2626;
-// //   border-radius: 50%;
-// //   color: #dc2626;
-// //   font-size: 10px;
-// //   font-weight: 900;
-// // }
-
-// // /* Empty over message */
-
-// // .empty-over {
-// //   width: 100%;
-// //   padding: 12px 8px;
-// //   color: #94a3b8;
-// //   font-size: 13px;
-// //   text-align: center;
-// // }
-
-// // /* =========================================
-// //    OVER LEGEND
-// // ========================================= */
-
-// // .over-legend {
-// //   display: flex;
-// //   align-items: center;
-// //   flex-wrap: wrap;
-// //   gap: 22px;
-// //   margin-top: 20px;
-// //   padding-top: 16px;
-// //   border-top: 1px solid rgba(255, 255, 255, 0.08);
-// // }
-
-// // .over-legend span {
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 8px;
-// //   color: #cbd5e1;
-// //   font-size: 12px;
-// //   font-weight: 600;
-// // }
-
-// // .legend-dot {
-// //   display: inline-block;
-// //   width: 9px;
-// //   height: 9px;
-// //   border-radius: 50%;
-// // }
-
-// // .legend-dot.legal {
-// //   background: #22c55e;
-// // }
-
-// // .legend-dot.extra {
-// //   background: #f59e0b;
-// // }
-
-// // .legend-dot.wicket {
-// //   background: #ef4444;
-// // }
-
-// // /* =========================================
-// //    RESPONSIVE DESIGN
-// // ========================================= */
-
-// // @media (max-width: 768px) {
-// //   .current-over-card,
-// //   .match-scorecard {
-// //     padding: 18px;
-// //     border-radius: 14px;
-// //   }
-
-// //   .current-over-header {
-// //     margin-bottom: 18px;
-// //   }
-
-// //   .current-over-header h3 {
-// //     font-size: 20px;
-// //   }
-
-// //   .current-over-balls {
-// //     gap: 12px;
-// //     padding: 14px;
-// //   }
-
-// //   .ball-result {
-// //     width: 43px;
-// //     height: 43px;
-// //     font-size: 14px;
-// //   }
-
-// //   .over-legend {
-// //     gap: 15px;
-// //   }
-// // }
-
-// // @media (max-width: 480px) {
-// //   .current-over-card,
-// //   .match-scorecard {
-// //     padding: 14px;
-// //   }
-
-// //   .current-over-header h3 {
-// //     font-size: 18px;
-// //   }
-
-// //   .current-over-header .eyebrow {
-// //     font-size: 10px;
-// //     letter-spacing: 1.5px;
-// //   }
-
-// //   .over-number {
-// //     padding: 8px 10px;
-// //     font-size: 11px;
-// //   }
-
-// //   .current-over-balls {
-// //     gap: 10px;
-// //     padding: 12px;
-// //   }
-
-// //   .ball-result {
-// //     width: 38px;
-// //     height: 38px;
-// //     font-size: 12px;
-// //   }
-
-// //   .ball-wicket-mark {
-// //     width: 17px;
-// //     height: 17px;
-// //     top: -6px;
-// //     right: -6px;
-// //     font-size: 9px;
-// //   }
-
-// //   .over-legend {
-// //     gap: 12px;
-// //   }
-
-// //   .over-legend span {
-// //     gap: 6px;
-// //     font-size: 11px;
-// //   }
-// // }
-
-// // /* =========================================================
-// //    PAGE
-// // ========================================================= */
-
-// // .scoreboard-page {
-// //   min-height: 100vh;
-// //   color: var(--sb-text);
-
-// //   background:
-// //     radial-gradient(
-// //       circle at 8% 5%,
-// //       rgba(34, 197, 94, 0.08),
-// //       transparent 28%
-// //     ),
-// //     radial-gradient(
-// //       circle at 92% 12%,
-// //       rgba(56, 189, 248, 0.07),
-// //       transparent 25%
-// //     ),
-// //     radial-gradient(
-// //       circle at 50% 100%,
-// //       rgba(167, 139, 250, 0.05),
-// //       transparent 30%
-// //     ),
-// //     linear-gradient(
-// //       135deg,
-// //       #05070b 0%,
-// //       #080d14 45%,
-// //       #06090f 100%
-// //     );
-
-// //   position: relative;
-// //   overflow-x: hidden;
-// //   padding-bottom: 60px;
-
-// //   font-family:
-// //     Inter,
-// //     ui-sans-serif,
-// //     system-ui,
-// //     -apple-system,
-// //     BlinkMacSystemFont,
-// //     "Segoe UI",
-// //     sans-serif;
-// // }
-
-// // .scoreboard-page::before {
-// //   content: "";
-// //   position: fixed;
-// //   inset: 0;
-// //   pointer-events: none;
-// //   opacity: 0.22;
-
-// //   background-image:
-// //     linear-gradient(
-// //       rgba(255, 255, 255, 0.018) 1px,
-// //       transparent 1px
-// //     ),
-// //     linear-gradient(
-// //       90deg,
-// //       rgba(255, 255, 255, 0.018) 1px,
-// //       transparent 1px
-// //     );
-
-// //   background-size: 45px 45px;
-
-// //   mask-image: linear-gradient(
-// //     to bottom,
-// //     black,
-// //     transparent 85%
-// //   );
-// // }
-
-// // /* =========================================================
-// //    HEADER
-// // ========================================================= */
-
-// // .scoreboard-header {
-// //   position: sticky;
-// //   top: 0;
-// //   z-index: 50;
-
-// //   min-height: 82px;
-// //   padding: 15px clamp(20px, 4vw, 55px);
-
-// //   display: flex;
-// //   align-items: center;
-// //   justify-content: space-between;
-// //   gap: 20px;
-
-// //   background: rgba(6, 9, 14, 0.82);
-// //   border-bottom: 1px solid var(--sb-border);
-
-// //   backdrop-filter: blur(24px);
-// //   -webkit-backdrop-filter: blur(24px);
-
-// //   box-shadow:
-// //     0 10px 35px rgba(0, 0, 0, 0.2);
-// // }
-
-// // .header-left {
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 28px;
-// //   min-width: 0;
-// // }
-
-// // .back-button {
-// //   height: 42px;
-
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 9px;
-
-// //   padding: 0 15px;
-
-// //   color: #dbe4ef;
-// //   background: rgba(255, 255, 255, 0.045);
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: 12px;
-
-// //   font-size: 13px;
-// //   font-weight: 700;
-
-// //   cursor: pointer;
-
-// //   transition:
-// //     transform 0.2s ease,
-// //     background 0.2s ease,
-// //     border-color 0.2s ease;
-// // }
-
-// // .back-button:hover {
-// //   transform: translateX(-2px);
-
-// //   background: rgba(255, 255, 255, 0.08);
-// //   border-color: var(--sb-border-light);
-// // }
-
-// // .page-brand {
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 13px;
-// // }
-
-// // .brand-icon {
-// //   width: 46px;
-// //   height: 46px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   border-radius: 14px;
-
-// //   color: #fff;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       #22c55e,
-// //       #15803d
-// //     );
-
-// //   box-shadow:
-// //     0 8px 30px rgba(34, 197, 94, 0.25),
-// //     inset 0 1px 0 rgba(255, 255, 255, 0.2);
-// // }
-
-// // .page-brand h1 {
-// //   margin: 0;
-
-// //   font-size: clamp(18px, 2vw, 22px);
-// //   line-height: 1.15;
-
-// //   font-weight: 800;
-// //   letter-spacing: -0.03em;
-// // }
-
-// // .page-brand p {
-// //   margin: 5px 0 0;
-
-// //   color: var(--sb-muted);
-
-// //   font-size: 11px;
-// //   font-weight: 700;
-// //   letter-spacing: 0.13em;
-// //   text-transform: uppercase;
-// // }
-
-// // .header-right {
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 10px;
-// // }
-
-// // .role-badge {
-// //   min-height: 37px;
-
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 8px;
-
-// //   padding: 0 13px;
-
-// //   border-radius: 999px;
-
-// //   color: #dbeafe;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(56, 189, 248, 0.14),
-// //       rgba(167, 139, 250, 0.1)
-// //     );
-
-// //   border: 1px solid rgba(125, 211, 252, 0.18);
-
-// //   font-size: 11px;
-// //   font-weight: 800;
-// //   letter-spacing: 0.09em;
-// // }
-
-// // /* =========================================================
-// //    MAIN
-// // ========================================================= */
-
-// // .scoreboard-content {
-// //   position: relative;
-// //   z-index: 2;
-
-// //   width: min(1280px, calc(100% - 40px));
-
-// //   margin: 30px auto 0;
-// // }
-
-// // /* =========================================================
-// //    EYEBROW
-// // ========================================================= */
-
-// // .eyebrow {
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 7px;
-
-// //   color: #7dd3fc;
-
-// //   font-size: 10px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.17em;
-// //   text-transform: uppercase;
-// // }
-
-// // /* =========================================================
-// //    ERROR
-// // ========================================================= */
-
-// // .error-banner {
-// //   min-height: 54px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 12px;
-
-// //   margin-bottom: 20px;
-// //   padding: 12px 16px;
-
-// //   color: #fecaca;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(127, 29, 29, 0.4),
-// //       rgba(69, 10, 10, 0.55)
-// //     );
-
-// //   border: 1px solid rgba(248, 113, 113, 0.2);
-// //   border-radius: 15px;
-
-// //   box-shadow:
-// //     0 15px 35px rgba(127, 29, 29, 0.12);
-// // }
-
-// // .error-banner span {
-// //   flex: 1;
-// //   font-size: 13px;
-// //   font-weight: 600;
-// // }
-
-// // .error-banner button {
-// //   width: 32px;
-// //   height: 32px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #fecaca;
-// //   background: rgba(255, 255, 255, 0.06);
-
-// //   border: 0;
-// //   border-radius: 9px;
-
-// //   cursor: pointer;
-// // }
-
-// // /* =========================================================
-// //    MATCH SELECTOR
-// // ========================================================= */
-
-// // .match-selector-card {
-// //   position: relative;
-// //   overflow: hidden;
-
-// //   padding: 28px;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(18, 25, 37, 0.96),
-// //       rgba(10, 15, 23, 0.96)
-// //     );
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: var(--sb-radius);
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .match-selector-card::before {
-// //   content: "";
-
-// //   position: absolute;
-// //   top: -100px;
-// //   right: -80px;
-
-// //   width: 260px;
-// //   height: 260px;
-
-// //   border-radius: 50%;
-
-// //   background:
-// //     radial-gradient(
-// //       circle,
-// //       rgba(34, 197, 94, 0.11),
-// //       transparent 68%
-// //     );
-
-// //   pointer-events: none;
-// // }
-
-// // .section-heading {
-// //   position: relative;
-// //   z-index: 1;
-
-// //   display: flex;
-// //   align-items: flex-start;
-// //   justify-content: space-between;
-// //   gap: 20px;
-// // }
-
-// // .section-heading h2 {
-// //   margin: 7px 0 6px;
-
-// //   font-size: 25px;
-// //   line-height: 1.15;
-
-// //   letter-spacing: -0.04em;
-// // }
-
-// // .section-heading p {
-// //   margin: 0;
-
-// //   max-width: 600px;
-
-// //   color: var(--sb-muted);
-
-// //   font-size: 13px;
-// //   line-height: 1.6;
-// // }
-
-// // .live-indicator {
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 8px;
-
-// //   padding: 8px 11px;
-
-// //   color: #86efac;
-
-// //   background: var(--sb-green-soft);
-
-// //   border: 1px solid rgba(34, 197, 94, 0.18);
-// //   border-radius: 999px;
-
-// //   font-size: 10px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.12em;
-// //   white-space: nowrap;
-// // }
-
-// // .live-indicator span {
-// //   width: 7px;
-// //   height: 7px;
-
-// //   border-radius: 50%;
-
-// //   background: var(--sb-green);
-
-// //   box-shadow:
-// //     0 0 0 4px rgba(34, 197, 94, 0.08),
-// //     0 0 16px rgba(34, 197, 94, 0.7);
-
-// //   animation: livePulse 1.8s infinite;
-// // }
-
-// // @keyframes livePulse {
-// //   0%,
-// //   100% {
-// //     opacity: 1;
-// //     transform: scale(1);
-// //   }
-
-// //   50% {
-// //     opacity: 0.55;
-// //     transform: scale(0.8);
-// //   }
-// // }
-
-// // .match-select-wrapper {
-// //   position: relative;
-// //   margin-top: 24px;
-// // }
-
-// // .match-select-wrapper select {
-// //   width: 100%;
-// //   height: 56px;
-
-// //   appearance: none;
-// //   -webkit-appearance: none;
-
-// //   padding: 0 52px 0 17px;
-
-// //   color: #f8fafc;
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(255, 255, 255, 0.065),
-// //       rgba(255, 255, 255, 0.025)
-// //     );
-
-// //   border: 1px solid var(--sb-border-light);
-// //   border-radius: 14px;
-
-// //   outline: none;
-
-// //   font-size: 14px;
-// //   font-weight: 700;
-
-// //   cursor: pointer;
-
-// //   transition:
-// //     border-color 0.2s ease,
-// //     box-shadow 0.2s ease,
-// //     background 0.2s ease;
-// // }
-
-// // .match-select-wrapper select:hover {
-// //   background: rgba(255, 255, 255, 0.07);
-// // }
-
-// // .match-select-wrapper select:focus {
-// //   border-color: rgba(34, 197, 94, 0.55);
-
-// //   box-shadow:
-// //     0 0 0 4px rgba(34, 197, 94, 0.08);
-// // }
-
-// // .match-select-wrapper select option {
-// //   color: #111827;
-// //   background: #fff;
-// // }
-
-// // .match-select-wrapper > svg {
-// //   position: absolute;
-
-// //   right: 17px;
-// //   top: 50%;
-
-// //   transform: translateY(-50%);
-
-// //   color: #9ca3af;
-
-// //   pointer-events: none;
-// // }
-
-// // /* =========================================================
-// //    EMPTY STATE
-// // ========================================================= */
-
-// // .empty-scoreboard-card {
-// //   margin-top: 22px;
-// //   padding: 70px 30px;
-
-// //   text-align: center;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(17, 24, 36, 0.94),
-// //       rgba(9, 13, 21, 0.94)
-// //     );
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: var(--sb-radius);
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .empty-icon {
-// //   width: 78px;
-// //   height: 78px;
-
-// //   margin: 0 auto 20px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #67e8f9;
-
-// //   background:
-// //     radial-gradient(
-// //       circle,
-// //       rgba(34, 211, 238, 0.12),
-// //       rgba(34, 211, 238, 0.025)
-// //     );
-
-// //   border: 1px solid rgba(34, 211, 238, 0.14);
-// //   border-radius: 24px;
-// // }
-
-// // .empty-scoreboard-card h2 {
-// //   margin: 0 0 8px;
-
-// //   font-size: 21px;
-// //   letter-spacing: -0.025em;
-// // }
-
-// // .empty-scoreboard-card p {
-// //   margin: 0;
-
-// //   color: var(--sb-muted);
-// //   font-size: 13px;
-// // }
-
-// // /* =========================================================
-// //    START MATCH
-// // ========================================================= */
-
-// // .start-match-card {
-// //   position: relative;
-
-// //   margin-top: 22px;
-// //   padding: 25px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 20px;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(15, 30, 23, 0.96),
-// //       rgba(10, 18, 20, 0.96)
-// //     );
-
-// //   border: 1px solid rgba(34, 197, 94, 0.16);
-// //   border-radius: var(--sb-radius);
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .start-match-icon {
-// //   width: 62px;
-// //   height: 62px;
-
-// //   flex: 0 0 62px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #86efac;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(34, 197, 94, 0.2),
-// //       rgba(22, 163, 74, 0.07)
-// //     );
-
-// //   border: 1px solid rgba(34, 197, 94, 0.18);
-// //   border-radius: 18px;
-// // }
-
-// // .start-match-content {
-// //   flex: 1;
-// // }
-
-// // .start-match-content h2 {
-// //   margin: 6px 0 5px;
-
-// //   font-size: 21px;
-// //   letter-spacing: -0.03em;
-// // }
-
-// // .start-match-content h2 span {
-// //   color: var(--sb-muted);
-// //   font-weight: 500;
-// // }
-
-// // .start-match-content p {
-// //   margin: 0;
-
-// //   color: var(--sb-muted);
-// //   font-size: 13px;
-// // }
-
-// // /* =========================================================
-// //    BUTTONS
-// // ========================================================= */
-
-// // .primary-action-button,
-// // .secondary-action-button,
-// // .complete-button,
-// // .undo-button,
-// // .record-exception-button,
-// // .new-bowler-form button {
-// //   display: inline-flex;
-// //   align-items: center;
-// //   justify-content: center;
-// //   gap: 8px;
-
-// //   border: 0;
-
-// //   font-family: inherit;
-// //   font-size: 12px;
-// //   font-weight: 800;
-
-// //   cursor: pointer;
-
-// //   transition:
-// //     transform 0.2s ease,
-// //     box-shadow 0.2s ease,
-// //     background 0.2s ease,
-// //     border-color 0.2s ease;
-// // }
-
-// // .primary-action-button {
-// //   min-height: 46px;
-// //   padding: 0 18px;
-
-// //   color: #04110a;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       #4ade80,
-// //       #16a34a
-// //     );
-
-// //   border-radius: 12px;
-
-// //   box-shadow:
-// //     0 10px 30px rgba(34, 197, 94, 0.18);
-// // }
-
-// // .primary-action-button:hover {
-// //   transform: translateY(-2px);
-
-// //   box-shadow:
-// //     0 15px 35px rgba(34, 197, 94, 0.28);
-// // }
-
-// // .secondary-action-button {
-// //   min-height: 43px;
-// //   padding: 0 15px;
-
-// //   color: #dbeafe;
-
-// //   background: rgba(255, 255, 255, 0.055);
-
-// //   border: 1px solid var(--sb-border-light);
-// //   border-radius: 11px;
-// // }
-
-// // .secondary-action-button:hover {
-// //   transform: translateY(-1px);
-// //   background: rgba(255, 255, 255, 0.09);
-// // }
-
-// // .complete-button {
-// //   min-height: 43px;
-// //   padding: 0 17px;
-
-// //   color: #fff;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       #ef4444,
-// //       #b91c1c
-// //     );
-
-// //   border-radius: 11px;
-
-// //   box-shadow:
-// //     0 10px 25px rgba(239, 68, 68, 0.14);
-// // }
-
-// // .complete-button:hover {
-// //   transform: translateY(-1px);
-
-// //   box-shadow:
-// //     0 15px 30px rgba(239, 68, 68, 0.22);
-// // }
-
-// // button:disabled {
-// //   cursor: not-allowed;
-// //   opacity: 0.5;
-// //   transform: none !important;
-// // }
-
-// // /* =========================================================
-// //    COMPLETED RESULT BANNER
-// // ========================================================= */
-
-// // .completed-result-banner {
-// //   margin-top: 22px;
-// //   padding: 20px 22px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 16px;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(34, 197, 94, 0.13),
-// //       rgba(15, 21, 31, 0.96)
-// //     );
-
-// //   border: 1px solid rgba(34, 197, 94, 0.24);
-// //   border-radius: var(--sb-radius);
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .completed-result-icon {
-// //   width: 54px;
-// //   height: 54px;
-// //   flex-shrink: 0;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #4ade80;
-
-// //   background: rgba(34, 197, 94, 0.13);
-// //   border: 1px solid rgba(34, 197, 94, 0.22);
-// //   border-radius: 16px;
-// // }
-
-// // .completed-result-content {
-// //   flex: 1;
-// //   min-width: 0;
-// // }
-
-// // .completed-result-label {
-// //   display: block;
-// //   margin-bottom: 5px;
-
-// //   color: #4ade80;
-// //   font-size: 10px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.16em;
-// // }
-
-// // .completed-result-content h2 {
-// //   margin: 0;
-// //   color: #f8fafc;
-// //   font-size: 23px;
-// //   font-weight: 900;
-// //   letter-spacing: -0.03em;
-// // }
-
-// // .completed-result-content p {
-// //   margin: 5px 0 0;
-// //   color: var(--sb-muted);
-// //   font-size: 14px;
-// //   font-weight: 700;
-// // }
-
-// // .final-score-card {
-// //   margin-top: 16px;
-// //   padding: 24px;
-
-// //   display: grid;
-// //   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-// //   align-items: center;
-// //   gap: 24px;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(20, 27, 39, 0.96),
-// //       rgba(10, 15, 23, 0.96)
-// //     );
-
-// //   border: 1px solid rgba(255, 255, 255, 0.08);
-// //   border-radius: var(--sb-radius);
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .final-score-team {
-// //   display: flex;
-// //   flex-direction: column;
-// //   gap: 6px;
-// // }
-
-// // .final-score-team:first-child {
-// //   text-align: left;
-// // }
-
-// // .final-score-team:last-child {
-// //   text-align: right;
-// // }
-
-// // .final-score-team span {
-// //   color: var(--sb-muted);
-// //   font-size: 11px;
-// //   font-weight: 800;
-// //   letter-spacing: 0.08em;
-// //   text-transform: uppercase;
-// // }
-
-// // .final-score-team strong {
-// //   color: #f8fafc;
-// //   font-size: 38px;
-// //   font-weight: 900;
-// //   line-height: 1;
-// //   font-variant-numeric: tabular-nums;
-// // }
-
-// // .final-score-vs {
-// //   color: #657184;
-// //   font-size: 11px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.12em;
-// // }
-
-// // .bowler-final-overs {
-// //   margin-top: 10px;
-// //   display: inline-flex;
-// //   align-items: baseline;
-// //   gap: 6px;
-// // }
-
-// // .bowler-final-overs strong {
-// //   color: #f8fafc;
-// //   font-size: 18px;
-// //   font-weight: 900;
-// //   font-variant-numeric: tabular-nums;
-// // }
-
-// // .bowler-final-overs span {
-// //   color: #7e8999;
-// //   font-size: 10px;
-// //   font-weight: 800;
-// //   text-transform: uppercase;
-// // }
-
-// // .selection-required-message {
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 12px;
-// //   margin-top: 14px;
-// //   padding: 14px 16px;
-// //   border-radius: 14px;
-// //   color: #cbd5e1;
-// //   background: rgba(56, 189, 248, 0.07);
-// //   border: 1px solid rgba(56, 189, 248, 0.15);
-// // }
-
-// // .selection-required-message svg {
-// //   flex-shrink: 0;
-// //   color: #38bdf8;
-// // }
-
-// // .selection-required-message div {
-// //   display: flex;
-// //   flex-direction: column;
-// //   gap: 3px;
-// // }
-
-// // .selection-required-message strong {
-// //   color: #f8fafc;
-// //   font-size: 13px;
-// // }
-
-// // .selection-required-message span {
-// //   color: #8290a2;
-// //   font-size: 12px;
-// // }
-
-// // /* =========================================================
-// //    COMPLETED MATCH
-// // ========================================================= */
-
-// // .completed-match-card {
-// //   margin-top: 22px;
-// //   padding: 27px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 20px;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(35, 29, 10, 0.94),
-// //       rgba(20, 17, 10, 0.96)
-// //     );
-
-// //   border: 1px solid rgba(250, 204, 21, 0.17);
-// //   border-radius: var(--sb-radius);
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .completed-icon {
-// //   width: 62px;
-// //   height: 62px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #fde68a;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(250, 204, 21, 0.16),
-// //       rgba(180, 83, 9, 0.08)
-// //     );
-
-// //   border: 1px solid rgba(250, 204, 21, 0.17);
-// //   border-radius: 18px;
-// // }
-
-// // .completed-match-card > div:nth-child(2) {
-// //   flex: 1;
-// // }
-
-// // .completed-match-card h2 {
-// //   margin: 5px 0;
-
-// //   font-size: 21px;
-// //   letter-spacing: -0.03em;
-// // }
-
-// // .completed-match-card h2 span {
-// //   color: var(--sb-muted);
-// //   font-weight: 500;
-// // }
-
-// // .completed-match-card p {
-// //   margin: 0;
-
-// //   color: var(--sb-muted);
-// //   font-size: 13px;
-// // }
-
-// // /* =========================================================
-// //    SCORE HERO
-// // ========================================================= */
-
-// // .score-hero {
-// //   position: relative;
-// //   overflow: hidden;
-
-// //   margin-top: 22px;
-// //   padding: 30px;
-
-// //   background:
-// //     radial-gradient(
-// //       circle at 80% 15%,
-// //       rgba(34, 197, 94, 0.12),
-// //       transparent 32%
-// //     ),
-// //     linear-gradient(
-// //       145deg,
-// //       #111b19,
-// //       #0a1215 60%,
-// //       #081014
-// //     );
-
-// //   border: 1px solid rgba(34, 197, 94, 0.17);
-// //   border-radius: 26px;
-
-// //   box-shadow:
-// //     0 30px 80px rgba(0, 0, 0, 0.38),
-// //     inset 0 1px 0 rgba(255, 255, 255, 0.035);
-// // }
-
-// // .score-hero::after {
-// //   content: "";
-
-// //   position: absolute;
-// //   width: 320px;
-// //   height: 320px;
-
-// //   right: -150px;
-// //   bottom: -190px;
-
-// //   border-radius: 50%;
-
-// //   border: 1px solid rgba(34, 197, 94, 0.1);
-
-// //   box-shadow:
-// //     0 0 0 30px rgba(34, 197, 94, 0.018),
-// //     0 0 0 60px rgba(34, 197, 94, 0.012);
-
-// //   pointer-events: none;
-// // }
-
-// // .score-hero-top {
-// //   position: relative;
-// //   z-index: 1;
-
-// //   display: flex;
-// //   justify-content: space-between;
-// //   align-items: flex-start;
-// //   gap: 25px;
-// // }
-
-// // .score-hero-top .eyebrow {
-// //   color: #86efac;
-// // }
-
-// // .score-hero h2 {
-// //   margin: 8px 0 0;
-
-// //   font-size: clamp(58px, 8vw, 92px);
-
-// //   line-height: 0.92;
-
-// //   letter-spacing: -0.075em;
-// //   font-weight: 900;
-
-// //   font-variant-numeric: tabular-nums;
-
-// //   text-shadow:
-// //     0 8px 30px rgba(0, 0, 0, 0.25);
-// // }
-
-// // .score-hero h2 span {
-// //   margin: 0 6px;
-
-// //   color: rgba(255, 255, 255, 0.25);
-// //   font-weight: 500;
-// // }
-
-// // .score-hero-top p {
-// //   margin: 13px 0 0;
-
-// //   color: #9ca3af;
-
-// //   font-size: 13px;
-// //   font-weight: 700;
-// // }
-
-// // .target-box {
-// //   min-width: 135px;
-
-// //   padding: 16px 18px;
-
-// //   text-align: right;
-
-// //   background: rgba(255, 255, 255, 0.045);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.09);
-// //   border-radius: 16px;
-// // }
-
-// // .target-box span {
-// //   display: block;
-
-// //   color: #7c8797;
-
-// //   font-size: 9px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.17em;
-// // }
-
-// // .target-box strong {
-// //   display: block;
-
-// //   margin-top: 5px;
-
-// //   color: #f8fafc;
-
-// //   font-size: 27px;
-// //   line-height: 1;
-
-// //   font-variant-numeric: tabular-nums;
-// // }
-
-// // .score-meta {
-// //   position: relative;
-// //   z-index: 2;
-
-// //   display: flex;
-// //   flex-wrap: wrap;
-// //   gap: 10px;
-
-// //   margin-top: 30px;
-// // }
-
-// // .score-meta div {
-// //   min-height: 36px;
-
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 8px;
-
-// //   padding: 0 12px;
-
-// //   color: #aeb9c7;
-
-// //   background: rgba(255, 255, 255, 0.04);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.07);
-// //   border-radius: 10px;
-
-// //   font-size: 11px;
-// //   font-weight: 700;
-// // }
-
-// // .score-meta svg {
-// //   color: #67e8f9;
-// // }
-
-// // /* =========================================================
-// //    LAST ACTION
-// // ========================================================= */
-
-// // .last-action {
-// //   margin-top: 15px;
-// //   padding: 13px 16px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 10px;
-
-// //   color: #bbf7d0;
-
-// //   background:
-// //     linear-gradient(
-// //       90deg,
-// //       rgba(34, 197, 94, 0.11),
-// //       rgba(34, 197, 94, 0.025)
-// //     );
-
-// //   border: 1px solid rgba(34, 197, 94, 0.12);
-// //   border-radius: 13px;
-
-// //   font-size: 12px;
-// //   font-weight: 700;
-// // }
-
-// // .last-action svg {
-// //   color: #4ade80;
-// // }
-
-// // /* =========================================================
-// //    NEW BOWLER
-// // ========================================================= */
-
-// // .new-bowler-card {
-// //   margin-top: 18px;
-// //   padding: 20px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 17px;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(56, 189, 248, 0.075),
-// //       rgba(14, 23, 38, 0.92)
-// //     );
-
-// //   border: 1px solid rgba(56, 189, 248, 0.13);
-// //   border-radius: 18px;
-
-// //   box-shadow: 0 18px 45px rgba(0, 0, 0, 0.2);
-// // }
-
-// // .new-bowler-icon {
-// //   width: 50px;
-// //   height: 50px;
-
-// //   flex: 0 0 50px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #7dd3fc;
-
-// //   background: rgba(56, 189, 248, 0.09);
-
-// //   border: 1px solid rgba(56, 189, 248, 0.14);
-// //   border-radius: 14px;
-// // }
-
-// // .new-bowler-text {
-// //   flex: 1;
-// // }
-
-// // .new-bowler-text h3 {
-// //   margin: 4px 0;
-
-// //   font-size: 17px;
-// // }
-
-// // .new-bowler-text p {
-// //   margin: 0;
-
-// //   color: var(--sb-muted);
-// //   font-size: 12px;
-// // }
-
-// // .new-bowler-form {
-// //   display: flex;
-// //   gap: 9px;
-// // }
-
-// // .new-bowler-form input,
-// // .new-bowler-form select {
-// //   width: 220px;
-// // }
-
-// // /* =========================================================
-// //    INPUTS
-// // ========================================================= */
-
-// // .scoreboard-page input,
-// // .scoreboard-page select {
-// //   box-sizing: border-box;
-
-// //   color: #f8fafc;
-
-// //   background:
-// //     rgba(255, 255, 255, 0.045);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.1);
-
-// //   outline: none;
-
-// //   font-family: inherit;
-
-// //   transition:
-// //     border-color 0.2s ease,
-// //     box-shadow 0.2s ease,
-// //     background 0.2s ease;
-// // }
-
-// // .scoreboard-page input:focus,
-// // .scoreboard-page select:focus {
-// //   border-color: rgba(56, 189, 248, 0.45);
-
-// //   background: rgba(255, 255, 255, 0.065);
-
-// //   box-shadow:
-// //     0 0 0 4px rgba(56, 189, 248, 0.07);
-// // }
-
-// // .scoreboard-page input::placeholder {
-// //   color: #667386;
-// // }
-
-// // /* =========================================================
-// //    PLAYERS
-// // ========================================================= */
-
-// // .players-grid {
-// //   margin-top: 18px;
-
-// //   display: grid;
-// //   grid-template-columns:
-// //     minmax(0, 1fr)
-// //     minmax(0, 1fr)
-// //     minmax(0, 1fr);
-
-// //   gap: 15px;
-// // }
-
-// // .player-card {
-// //   position: relative;
-// //   overflow: hidden;
-
-// //   min-height: 205px;
-
-// //   padding: 20px;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(17, 24, 36, 0.94),
-// //       rgba(9, 14, 22, 0.94)
-// //     );
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: 19px;
-
-// //   box-shadow:
-// //     0 18px 45px rgba(0, 0, 0, 0.22);
-
-// //   transition:
-// //     transform 0.2s ease,
-// //     border-color 0.2s ease;
-// // }
-
-// // .player-card:hover {
-// //   transform: translateY(-2px);
-// //   border-color: rgba(255, 255, 255, 0.13);
-// // }
-
-// // .striker-card {
-// //   border-color: rgba(34, 197, 94, 0.18);
-
-// //   background:
-// //     radial-gradient(
-// //       circle at 100% 0%,
-// //       rgba(34, 197, 94, 0.1),
-// //       transparent 38%
-// //     ),
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(17, 28, 23, 0.95),
-// //       rgba(9, 15, 19, 0.95)
-// //     );
-// // }
-
-// // .bowler-card {
-// //   background:
-// //     radial-gradient(
-// //       circle at 100% 0%,
-// //       rgba(56, 189, 248, 0.07),
-// //       transparent 40%
-// //     ),
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(17, 24, 36, 0.94),
-// //       rgba(9, 14, 22, 0.94)
-// //     );
-// // }
-
-// // .player-card-header {
-// //   display: flex;
-// //   align-items: center;
-// //   justify-content: space-between;
-// // }
-
-// // .player-role {
-// //   color: #718096;
-
-// //   font-size: 9px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.17em;
-// // }
-
-// // .batting-dot {
-// //   width: 8px;
-// //   height: 8px;
-
-// //   border-radius: 50%;
-
-// //   background: var(--sb-green);
-
-// //   box-shadow:
-// //     0 0 0 5px rgba(34, 197, 94, 0.07),
-// //     0 0 14px rgba(34, 197, 94, 0.6);
-// // }
-
-// // .player-name {
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 9px;
-
-// //   margin-top: 20px;
-// // }
-
-// // .player-name svg {
-// //   flex: 0 0 auto;
-// //   color: #7dd3fc;
-// // }
-
-// // .player-name input,
-// // .player-name select {
-// //   min-width: 0;
-// //   width: 100%;
-
-// //   height: 39px;
-
-// //   padding: 0 11px;
-
-// //   border-radius: 10px;
-
-// //   font-size: 13px;
-// //   font-weight: 700;
-// // }
-
-// // .player-stat {
-// //   display: flex;
-// //   align-items: baseline;
-// //   gap: 7px;
-
-// //   margin-top: 19px;
-// // }
-
-// // .player-stat strong {
-// //   font-size: 35px;
-// //   line-height: 1;
-
-// //   letter-spacing: -0.05em;
-// //   font-variant-numeric: tabular-nums;
-// // }
-
-// // .player-stat span {
-// //   color: #7f8a9a;
-
-// //   font-size: 12px;
-// //   font-weight: 700;
-// // }
-
-// // .player-mini-stats {
-// //   display: flex;
-// //   gap: 8px;
-
-// //   margin-top: 17px;
-// // }
-
-// // .player-mini-stats span {
-// //   padding: 7px 10px;
-
-// //   color: #8f9aaa;
-
-// //   background: rgba(255, 255, 255, 0.035);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.06);
-// //   border-radius: 8px;
-
-// //   font-size: 10px;
-// //   font-weight: 700;
-// // }
-
-// // .player-mini-stats strong {
-// //   margin-left: 4px;
-// //   color: #f8fafc;
-// // }
-
-// // .bowler-stat-line {
-// //   margin-top: 25px;
-
-// //   display: flex;
-// //   align-items: baseline;
-// //   gap: 7px;
-
-// //   flex-wrap: wrap;
-// // }
-
-// // .bowler-stat-line strong {
-// //   color: #f8fafc;
-
-// //   font-size: 32px;
-// //   line-height: 1;
-
-// //   font-variant-numeric: tabular-nums;
-// // }
-
-// // .bowler-stat-line span {
-// //   color: #7e8999;
-
-// //   margin-right: 10px;
-
-// //   font-size: 11px;
-// //   font-weight: 700;
-// // }
-
-// // /* =========================================================
-// //    CURRENT OVER
-// // ========================================================= */
-
-// // .current-over-card {
-// //   margin-top: 18px;
-// //   padding: 22px;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(17, 24, 36, 0.96),
-// //       rgba(9, 14, 22, 0.96)
-// //     );
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: 20px;
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .current-over-header {
-// //   display: flex;
-// //   justify-content: space-between;
-// //   align-items: center;
-// // }
-
-// // .current-over-header h3 {
-// //   margin: 5px 0 0;
-
-// //   font-size: 18px;
-// //   letter-spacing: -0.025em;
-// // }
-
-// // .over-number {
-// //   padding: 8px 11px;
-
-// //   color: #c4b5fd;
-
-// //   background: var(--sb-purple-soft);
-
-// //   border: 1px solid rgba(167, 139, 250, 0.15);
-// //   border-radius: 9px;
-
-// //   font-size: 10px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.06em;
-// // }
-
-// // .current-over-balls {
-// //   min-height: 72px;
-
-// //   margin-top: 20px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 10px;
-
-// //   overflow-x: auto;
-// //   padding-bottom: 4px;
-// // }
-
-// // .current-over-balls::-webkit-scrollbar {
-// //   height: 4px;
-// // }
-
-// // .current-over-balls::-webkit-scrollbar-thumb {
-// //   background: rgba(255, 255, 255, 0.12);
-// //   border-radius: 99px;
-// // }
-
-// // .empty-over {
-// //   width: 100%;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   min-height: 62px;
-
-// //   color: #677386;
-
-// //   background: rgba(255, 255, 255, 0.025);
-
-// //   border: 1px dashed rgba(255, 255, 255, 0.09);
-// //   border-radius: 13px;
-
-// //   font-size: 11px;
-// //   font-weight: 700;
-// // }
-
-// // .ball-result {
-// //   position: relative;
-
-// //   width: 54px;
-// //   height: 54px;
-
-// //   flex: 0 0 54px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #d9e2ed;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(255, 255, 255, 0.07),
-// //       rgba(255, 255, 255, 0.025)
-// //     );
-
-// //   border: 1px solid rgba(255, 255, 255, 0.1);
-// //   border-radius: 50%;
-
-// //   font-size: 12px;
-
-// //   box-shadow:
-// //     0 7px 18px rgba(0, 0, 0, 0.2);
-// // }
-
-// // .ball-result strong {
-// //   font-weight: 900;
-// //   white-space: nowrap;
-// // }
-
-// // .ball-extra {
-// //   color: #fde68a;
-
-// //   background:
-// //     radial-gradient(
-// //       circle,
-// //       rgba(250, 204, 21, 0.13),
-// //       rgba(250, 204, 21, 0.025)
-// //     );
-
-// //   border-color: rgba(250, 204, 21, 0.23);
-// // }
-
-// // .ball-wicket {
-// //   color: #fecaca;
-
-// //   background:
-// //     radial-gradient(
-// //       circle,
-// //       rgba(239, 68, 68, 0.17),
-// //       rgba(127, 29, 29, 0.035)
-// //     );
-
-// //   border-color: rgba(239, 68, 68, 0.3);
-
-// //   box-shadow:
-// //     0 8px 24px rgba(239, 68, 68, 0.12);
-// // }
-
-// // .ball-wicket-mark {
-// //   position: absolute;
-
-// //   right: -2px;
-// //   top: -3px;
-
-// //   width: 17px;
-// //   height: 17px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: white;
-
-// //   background: #dc2626;
-
-// //   border: 2px solid #0d131c;
-// //   border-radius: 50%;
-
-// //   font-size: 7px;
-// //   font-weight: 900;
-// // }
-
-// // .over-legend {
-// //   display: flex;
-// //   flex-wrap: wrap;
-// //   gap: 17px;
-
-// //   margin-top: 16px;
-// // }
-
-// // .over-legend span {
-// //   display: inline-flex;
-// //   align-items: center;
-// //   gap: 6px;
-
-// //   color: #768294;
-
-// //   font-size: 9px;
-// //   font-weight: 800;
-// //   text-transform: uppercase;
-// //   letter-spacing: 0.08em;
-// // }
-
-// // .legend-dot {
-// //   width: 6px;
-// //   height: 6px;
-
-// //   display: inline-block;
-
-// //   border-radius: 50%;
-// // }
-
-// // .legend-dot.legal {
-// //   background: #64748b;
-// // }
-
-// // .legend-dot.extra {
-// //   background: #facc15;
-// // }
-
-// // .legend-dot.wicket {
-// //   background: #ef4444;
-// // }
-
-// // /* =========================================================
-// //    SCORING CARD
-// // ========================================================= */
-
-// // .scoring-card {
-// //   margin-top: 18px;
-// //   padding: 25px;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(18, 26, 38, 0.97),
-// //       rgba(9, 14, 22, 0.97)
-// //     );
-
-// //   border: 1px solid rgba(56, 189, 248, 0.1);
-// //   border-radius: 22px;
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .scoring-header {
-// //   display: flex;
-// //   align-items: center;
-// //   justify-content: space-between;
-// //   gap: 15px;
-// // }
-
-// // .scoring-header h3 {
-// //   margin: 5px 0 0;
-
-// //   font-size: 19px;
-// //   letter-spacing: -0.025em;
-// // }
-
-// // .selected-run {
-// //   padding: 8px 12px;
-
-// //   color: #94a3b8;
-
-// //   background: rgba(255, 255, 255, 0.045);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.08);
-// //   border-radius: 10px;
-
-// //   font-size: 10px;
-// //   font-weight: 800;
-// // }
-
-// // .selected-run strong {
-// //   margin-left: 5px;
-
-// //   color: #f8fafc;
-
-// //   font-size: 15px;
-// // }
-
-// // /* =========================================================
-// //    RUN BUTTONS
-// // ========================================================= */
-
-// // .run-buttons {
-// //   display: grid;
-
-// //   grid-template-columns:
-// //     repeat(6, minmax(0, 1fr));
-
-// //   gap: 10px;
-
-// //   margin-top: 23px;
-// // }
-
-// // .run-button {
-// //   height: 64px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #f8fafc;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(255, 255, 255, 0.075),
-// //       rgba(255, 255, 255, 0.025)
-// //     );
-
-// //   border: 1px solid rgba(255, 255, 255, 0.1);
-// //   border-radius: 14px;
-
-// //   font-family: inherit;
-
-// //   font-size: 20px;
-// //   font-weight: 900;
-
-// //   cursor: pointer;
-
-// //   box-shadow:
-// //     0 8px 20px rgba(0, 0, 0, 0.17);
-
-// //   transition:
-// //     transform 0.16s ease,
-// //     background 0.16s ease,
-// //     border-color 0.16s ease,
-// //     box-shadow 0.16s ease;
-// // }
-
-// // .run-button:hover {
-// //   transform: translateY(-3px);
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(255, 255, 255, 0.12),
-// //       rgba(255, 255, 255, 0.045)
-// //     );
-
-// //   border-color: rgba(255, 255, 255, 0.17);
-
-// //   box-shadow:
-// //     0 13px 28px rgba(0, 0, 0, 0.25);
-// // }
-
-// // .run-button:active {
-// //   transform: translateY(1px) scale(0.98);
-// // }
-
-// // .run-button.dot {
-// //   color: #94a3b8;
-// // }
-
-// // .run-button.four {
-// //   color: #67e8f9;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(34, 211, 238, 0.11),
-// //       rgba(34, 211, 238, 0.025)
-// //     );
-
-// //   border-color: rgba(34, 211, 238, 0.18);
-// // }
-
-// // .run-button.six {
-// //   color: #c4b5fd;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(167, 139, 250, 0.13),
-// //       rgba(167, 139, 250, 0.025)
-// //     );
-
-// //   border-color: rgba(167, 139, 250, 0.2);
-// // }
-
-// // /* =========================================================
-// //    SPECIAL BUTTONS
-// // ========================================================= */
-
-// // .special-buttons {
-// //   display: grid;
-
-// //   grid-template-columns:
-// //     repeat(3, minmax(0, 1fr));
-
-// //   gap: 10px;
-
-// //   margin-top: 12px;
-// // }
-
-// // .special-button {
-// //   min-height: 53px;
-
-// //   display: inline-flex;
-// //   align-items: center;
-// //   justify-content: center;
-
-// //   border-radius: 13px;
-
-// //   font-family: inherit;
-
-// //   font-size: 11px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.08em;
-
-// //   cursor: pointer;
-
-// //   transition:
-// //     transform 0.18s ease,
-// //     box-shadow 0.18s ease;
-// // }
-
-// // .special-button:hover {
-// //   transform: translateY(-2px);
-// // }
-
-// // .special-button.wide {
-// //   color: #fde68a;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(250, 204, 21, 0.13),
-// //       rgba(250, 204, 21, 0.035)
-// //     );
-
-// //   border: 1px solid rgba(250, 204, 21, 0.18);
-// // }
-
-// // .special-button.no-ball {
-// //   color: #93c5fd;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(59, 130, 246, 0.13),
-// //       rgba(59, 130, 246, 0.035)
-// //     );
-
-// //   border: 1px solid rgba(59, 130, 246, 0.18);
-// // }
-
-// // .special-button.wicket {
-// //   color: #fecaca;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       rgba(239, 68, 68, 0.16),
-// //       rgba(127, 29, 29, 0.05)
-// //     );
-
-// //   border: 1px solid rgba(239, 68, 68, 0.2);
-
-// //   box-shadow:
-// //     0 8px 24px rgba(239, 68, 68, 0.08);
-// // }
-
-// // /* =========================================================
-// //    MANUAL EXCEPTION
-// // ========================================================= */
-
-// // .manual-exception-wrapper {
-// //   margin-top: 20px;
-
-// //   border: 1px solid rgba(167, 139, 250, 0.12);
-// //   border-radius: 16px;
-
-// //   background:
-// //     rgba(167, 139, 250, 0.025);
-
-// //   overflow: hidden;
-// // }
-
-// // .manual-exception-toggle {
-// //   width: 100%;
-// //   min-height: 55px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 10px;
-
-// //   padding: 0 16px;
-
-// //   color: #c4b5fd;
-
-// //   background: transparent;
-
-// //   border: 0;
-
-// //   font-family: inherit;
-
-// //   font-size: 12px;
-// //   font-weight: 800;
-
-// //   text-align: left;
-
-// //   cursor: pointer;
-// // }
-
-// // .manual-exception-toggle svg:first-child {
-// //   color: #a78bfa;
-// // }
-
-// // .manual-exception-toggle svg:last-child {
-// //   margin-left: auto;
-
-// //   transition: transform 0.25s ease;
-// // }
-
-// // .manual-exception-toggle .rotate {
-// //   transform: rotate(180deg);
-// // }
-
-// // .manual-exception-toggle:hover {
-// //   background: rgba(167, 139, 250, 0.045);
-// // }
-
-// // .manual-exception-panel {
-// //   padding: 22px;
-
-// //   border-top: 1px solid rgba(167, 139, 250, 0.1);
-
-// //   background:
-// //     linear-gradient(
-// //       180deg,
-// //       rgba(15, 19, 29, 0.9),
-// //       rgba(10, 14, 21, 0.96)
-// //     );
-// // }
-
-// // .exception-header h4 {
-// //   margin: 6px 0 5px;
-
-// //   font-size: 18px;
-// //   letter-spacing: -0.025em;
-// // }
-
-// // .exception-header p {
-// //   margin: 0;
-
-// //   color: var(--sb-muted);
-
-// //   font-size: 12px;
-// // }
-
-// // .exception-section {
-// //   margin-top: 22px;
-// // }
-
-// // .exception-section > label {
-// //   display: block;
-
-// //   margin-bottom: 10px;
-
-// //   color: #738093;
-
-// //   font-size: 9px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.15em;
-// // }
-
-// // .exception-quick-grid {
-// //   display: grid;
-
-// //   grid-template-columns:
-// //     repeat(5, minmax(0, 1fr));
-
-// //   gap: 9px;
-// // }
-
-// // .quick-exception {
-// //   min-height: 46px;
-
-// //   color: #d8e1ed;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(255, 255, 255, 0.06),
-// //       rgba(255, 255, 255, 0.025)
-// //     );
-
-// //   border: 1px solid rgba(255, 255, 255, 0.09);
-// //   border-radius: 11px;
-
-// //   font-family: inherit;
-
-// //   font-size: 11px;
-// //   font-weight: 900;
-
-// //   cursor: pointer;
-
-// //   transition:
-// //     transform 0.16s ease,
-// //     border-color 0.16s ease,
-// //     background 0.16s ease;
-// // }
-
-// // .quick-exception:hover {
-// //   transform: translateY(-2px);
-
-// //   background: rgba(255, 255, 255, 0.08);
-// //   border-color: rgba(255, 255, 255, 0.15);
-// // }
-
-// // .quick-exception.danger {
-// //   color: #fecaca;
-
-// //   background:
-// //     rgba(239, 68, 68, 0.075);
-
-// //   border-color:
-// //     rgba(239, 68, 68, 0.16);
-// // }
-
-// // .quick-exception.runout {
-// //   color: #fde68a;
-
-// //   background:
-// //     rgba(250, 204, 21, 0.055);
-
-// //   border-color:
-// //     rgba(250, 204, 21, 0.13);
-// // }
-
-// // /* =========================================================
-// //    EXCEPTION FORM
-// // ========================================================= */
-
-// // .exception-input-grid {
-// //   display: grid;
-
-// //   grid-template-columns:
-// //     1fr 1fr;
-
-// //   gap: 12px;
-// // }
-
-// // .exception-field {
-// //   display: flex;
-// //   flex-direction: column;
-// //   gap: 7px;
-
-// //   margin-top: 13px;
-// // }
-
-// // .exception-input-grid .exception-field {
-// //   margin-top: 0;
-// // }
-
-// // .exception-field > span {
-// //   color: #8792a3;
-
-// //   font-size: 10px;
-// //   font-weight: 800;
-// // }
-
-// // .exception-field input,
-// // .exception-field select {
-// //   width: 100%;
-// //   min-height: 44px;
-
-// //   padding: 0 12px;
-
-// //   border-radius: 10px;
-
-// //   font-size: 12px;
-// //   font-weight: 700;
-// // }
-
-// // .exception-field select {
-// //   appearance: auto;
-// // }
-
-// // .exception-checkbox {
-// //   margin-top: 15px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 9px;
-
-// //   color: #aeb8c6;
-
-// //   font-size: 11px;
-// //   font-weight: 700;
-
-// //   cursor: pointer;
-// // }
-
-// // .exception-checkbox input {
-// //   width: 16px;
-// //   height: 16px;
-
-// //   accent-color: #22c55e;
-
-// //   cursor: pointer;
-// // }
-
-// // .wicket-type-field {
-// //   max-width: 50%;
-// // }
-
-// // .exception-preview {
-// //   margin-top: 20px;
-// //   padding: 15px;
-
-// //   display: grid;
-
-// //   grid-template-columns:
-// //     1.4fr
-// //     repeat(3, 1fr);
-
-// //   gap: 8px;
-
-// //   background:
-// //     rgba(255, 255, 255, 0.03);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.07);
-// //   border-radius: 13px;
-// // }
-
-// // .exception-preview > div {
-// //   min-width: 0;
-
-// //   padding: 10px;
-
-// //   background: rgba(255, 255, 255, 0.025);
-
-// //   border-radius: 9px;
-// // }
-
-// // .exception-preview span {
-// //   display: block;
-
-// //   color: #687487;
-
-// //   font-size: 8px;
-// //   font-weight: 900;
-// //   letter-spacing: 0.1em;
-// // }
-
-// // .exception-preview strong {
-// //   display: block;
-
-// //   margin-top: 5px;
-
-// //   color: #f8fafc;
-
-// //   font-size: 14px;
-// //   font-weight: 900;
-
-// //   overflow: hidden;
-// //   text-overflow: ellipsis;
-// //   white-space: nowrap;
-// // }
-
-// // .record-exception-button {
-// //   width: 100%;
-// //   min-height: 48px;
-
-// //   margin-top: 12px;
-
-// //   color: #fff;
-
-// //   background:
-// //     linear-gradient(
-// //       135deg,
-// //       #7c3aed,
-// //       #5b21b6
-// //     );
-
-// //   border-radius: 11px;
-
-// //   box-shadow:
-// //     0 10px 28px rgba(124, 58, 237, 0.16);
-// // }
-
-// // .record-exception-button:hover {
-// //   transform: translateY(-2px);
-
-// //   box-shadow:
-// //     0 15px 34px rgba(124, 58, 237, 0.24);
-// // }
-
-// // /* =========================================================
-// //    HISTORY
-// // ========================================================= */
-
-// // .history-card {
-// //   margin-top: 18px;
-// //   padding: 22px;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(17, 24, 36, 0.95),
-// //       rgba(9, 14, 22, 0.95)
-// //     );
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: 20px;
-
-// //   box-shadow: var(--sb-shadow);
-// // }
-
-// // .history-header {
-// //   display: flex;
-// //   align-items: center;
-// //   justify-content: space-between;
-// // }
-
-// // .history-header h3 {
-// //   margin: 5px 0 0;
-
-// //   font-size: 18px;
-// // }
-
-// // .history-header > svg {
-// //   color: #64748b;
-// // }
-
-// // .empty-history {
-// //   margin-top: 18px;
-// //   padding: 25px;
-
-// //   text-align: center;
-
-// //   color: #677386;
-
-// //   background: rgba(255, 255, 255, 0.025);
-
-// //   border: 1px dashed rgba(255, 255, 255, 0.08);
-// //   border-radius: 12px;
-
-// //   font-size: 11px;
-// //   font-weight: 700;
-// // }
-
-// // .history-list {
-// //   margin-top: 17px;
-
-// //   display: flex;
-// //   flex-direction: column;
-
-// //   gap: 7px;
-// // }
-
-// // .history-row {
-// //   min-height: 54px;
-
-// //   display: flex;
-// //   align-items: center;
-// //   gap: 13px;
-
-// //   padding: 7px 10px;
-
-// //   background:
-// //     rgba(255, 255, 255, 0.028);
-
-// //   border: 1px solid rgba(255, 255, 255, 0.05);
-// //   border-radius: 11px;
-// // }
-
-// // .history-row:hover {
-// //   background: rgba(255, 255, 255, 0.045);
-// // }
-
-// // .history-ball {
-// //   width: 39px;
-// //   height: 39px;
-
-// //   flex: 0 0 39px;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   color: #f8fafc;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(56, 189, 248, 0.12),
-// //       rgba(56, 189, 248, 0.025)
-// //     );
-
-// //   border: 1px solid rgba(56, 189, 248, 0.12);
-// //   border-radius: 10px;
-
-// //   font-size: 10px;
-// //   font-weight: 900;
-// // }
-
-// // .history-info {
-// //   min-width: 0;
-
-// //   flex: 1;
-
-// //   display: flex;
-// //   flex-direction: column;
-// //   gap: 3px;
-// // }
-
-// // .history-info strong {
-// //   color: #dbe4ee;
-
-// //   font-size: 12px;
-
-// //   overflow: hidden;
-// //   text-overflow: ellipsis;
-// //   white-space: nowrap;
-// // }
-
-// // .history-info span {
-// //   color: #657183;
-
-// //   font-size: 9px;
-// //   font-weight: 700;
-// // }
-
-// // .history-runs {
-// //   color: #86efac;
-
-// //   font-size: 12px;
-// //   font-weight: 900;
-// // }
-
-// // .undo-button {
-// //   width: 100%;
-// //   min-height: 43px;
-
-// //   margin-top: 13px;
-
-// //   color: #fbbf24;
-
-// //   background:
-// //     rgba(245, 158, 11, 0.07);
-
-// //   border: 1px solid rgba(245, 158, 11, 0.13);
-// //   border-radius: 10px;
-// // }
-
-// // .undo-button:hover {
-// //   transform: translateY(-1px);
-
-// //   background:
-// //     rgba(245, 158, 11, 0.11);
-// // }
-
-// // /* =========================================================
-// //    MATCH CONTROLS
-// // ========================================================= */
-
-// // .match-controls-card {
-// //   margin-top: 18px;
-// //   padding: 17px;
-
-// //   display: flex;
-// //   justify-content: flex-end;
-// //   gap: 10px;
-
-// //   background:
-// //     rgba(11, 16, 24, 0.9);
-
-// //   border: 1px solid var(--sb-border);
-// //   border-radius: 18px;
-
-// //   box-shadow:
-// //     0 18px 45px rgba(0, 0, 0, 0.2);
-// // }
-
-// // /* =========================================================
-// //    LOADING
-// // ========================================================= */
-
-// // .loading-overlay {
-// //   position: fixed;
-// //   inset: 0;
-
-// //   z-index: 100;
-
-// //   display: grid;
-// //   place-items: center;
-
-// //   padding: 20px;
-
-// //   background:
-// //     rgba(3, 6, 10, 0.66);
-
-// //   backdrop-filter: blur(10px);
-// //   -webkit-backdrop-filter: blur(10px);
-// // }
-
-// // .loading-card {
-// //   min-width: 220px;
-
-// //   padding: 25px;
-
-// //   display: flex;
-// //   flex-direction: column;
-// //   align-items: center;
-
-// //   gap: 8px;
-
-// //   text-align: center;
-
-// //   background:
-// //     linear-gradient(
-// //       145deg,
-// //       rgba(20, 27, 39, 0.97),
-// //       rgba(9, 14, 22, 0.98)
-// //     );
-
-// //   border: 1px solid rgba(255, 255, 255, 0.1);
-// //   border-radius: 18px;
-
-// //   box-shadow:
-// //     0 30px 80px rgba(0, 0, 0, 0.5);
-// // }
-
-// // .loading-spinner {
-// //   width: 38px;
-// //   height: 38px;
-
-// //   margin-bottom: 5px;
-
-// //   border-radius: 50%;
-
-// //   border:
-// //     3px solid rgba(255, 255, 255, 0.09);
-
-// //   border-top-color: #22c55e;
-
-// //   animation:
-// //     spin 0.8s linear infinite;
-// // }
-
-// // @keyframes spin {
-// //   to {
-// //     transform: rotate(360deg);
-// //   }
-// // }
-
-// // .loading-card strong {
-// //   color: #f8fafc;
-
-// //   font-size: 13px;
-// // }
-
-// // .loading-card span {
-// //   color: #697587;
-
-// //   font-size: 10px;
-// //   font-weight: 700;
-// // }
-
-// // /* =========================================================
-// //    SCROLLBAR
-// // ========================================================= */
-
-// // .scoreboard-page::-webkit-scrollbar {
-// //   width: 9px;
-// // }
-
-// // .scoreboard-page::-webkit-scrollbar-track {
-// //   background: #06090e;
-// // }
-
-// // .scoreboard-page::-webkit-scrollbar-thumb {
-// //   background:
-// //     linear-gradient(
-// //       #263242,
-// //       #151e2b
-// //     );
-
-// //   border-radius: 20px;
-
-// //   border: 2px solid #06090e;
-// // }
-
-// // .scoreboard-page::-webkit-scrollbar-thumb:hover {
-// //   background: #344154;
-// // }
-
-// // /* =========================================================
-// //    RESPONSIVE - TABLET
-// // ========================================================= */
-
-// // @media (max-width: 950px) {
-// //   .scoreboard-content {
-// //     width: min(100% - 28px, 760px);
-// //   }
-
-// //   .players-grid {
-// //     grid-template-columns:
-// //       repeat(2, minmax(0, 1fr));
-// //   }
-
-// //   .bowler-card {
-// //     grid-column: span 2;
-// //   }
-
-// //   .exception-quick-grid {
-// //     grid-template-columns:
-// //       repeat(4, minmax(0, 1fr));
-// //   }
-
-// //   .run-buttons {
-// //     grid-template-columns:
-// //       repeat(3, minmax(0, 1fr));
-// //   }
-// // }
-
-// // /* =========================================================
-// //    RESPONSIVE - MOBILE
-// // ========================================================= */
-
-// // @media (max-width: 700px) {
-// //   .scoreboard-header {
-// //     position: relative;
-
-// //     padding: 14px 16px;
-
-// //     align-items: flex-start;
-// //   }
-
-// //   .header-left {
-// //     gap: 12px;
-// //   }
-
-// //   .back-button {
-// //     width: 42px;
-// //     padding: 0;
-
-// //     justify-content: center;
-
-// //     font-size: 0;
-// //   }
-
-// //   .back-button svg {
-// //     margin: 0;
-// //   }
-
-// //   .page-brand h1 {
-// //     font-size: 17px;
-// //   }
-
-// //   .page-brand p {
-// //     font-size: 8px;
-// //   }
-
-// //   .brand-icon {
-// //     width: 40px;
-// //     height: 40px;
-// //   }
-
-// //   .role-badge {
-// //     padding: 0 9px;
-
-// //     font-size: 9px;
-// //   }
-
-// //   .role-badge svg {
-// //     display: none;
-// //   }
-
-// //   .scoreboard-content {
-// //     width: calc(100% - 20px);
-// //     margin-top: 16px;
-// //   }
-
-// //   .match-selector-card,
-// //   .score-hero,
-// //   .scoring-card,
-// //   .current-over-card,
-// //   .history-card {
-// //     padding: 18px;
-// //   }
-
-// //   .section-heading {
-// //     flex-direction: column;
-// //   }
-
-// //   .live-indicator {
-// //     align-self: flex-start;
-// //   }
-
-// //   .score-hero-top {
-// //     flex-direction: column;
-// //   }
-
-// //   .target-box {
-// //     width: 100%;
-// //     box-sizing: border-box;
-
-// //     display: flex;
-// //     justify-content: space-between;
-// //     align-items: center;
-
-// //     text-align: left;
-// //   }
-
-// //   .target-box strong {
-// //     margin: 0;
-// //   }
-
-// //   .score-meta {
-// //     gap: 7px;
-// //   }
-
-// //   .score-meta div {
-// //     flex: 1;
-// //     justify-content: center;
-// //   }
-
-// //   .start-match-card,
-// //   .completed-match-card,
-// //   .new-bowler-card {
-// //     align-items: flex-start;
-// //     flex-direction: column;
-// //   }
-
-// //   .start-match-content {
-// //     width: 100%;
-// //   }
-
-// //   .primary-action-button,
-// //   .secondary-action-button,
-// //   .complete-button {
-// //     width: 100%;
-// //   }
-
-// //   .new-bowler-form {
-// //     width: 100%;
-// //     flex-direction: column;
-// //   }
-
-// //   .new-bowler-form input,
-// // .new-bowler-form select {
-// //     width: 100%;
-// //   }
-
-// //   .new-bowler-form button {
-// //     width: 100%;
-// //     min-height: 44px;
-// //   }
-
-// //   .players-grid {
-// //     grid-template-columns: 1fr;
-// //   }
-
-// //   .bowler-card {
-// //     grid-column: auto;
-// //   }
-
-// //   .exception-quick-grid {
-// //     grid-template-columns:
-// //       repeat(2, minmax(0, 1fr));
-// //   }
-
-// //   .exception-input-grid {
-// //     grid-template-columns: 1fr;
-// //   }
-
-// //   .wicket-type-field {
-// //     max-width: 100%;
-// //   }
-
-// //   .exception-preview {
-// //     grid-template-columns:
-// //       1fr 1fr;
-// //   }
-
-// //   .exception-preview > div:first-child {
-// //     grid-column: span 2;
-// //   }
-
-// //   .match-controls-card {
-// //     flex-direction: column;
-// //   }
-
-// //   .match-controls-card button {
-// //     width: 100%;
-// //   }
-// // }
-
-// // /* =========================================================
-// //    SMALL MOBILE
-// // ========================================================= */
-
-// // @media (max-width: 430px) {
-// //   .page-brand p {
-// //     display: none;
-// //   }
-
-// //   .score-hero h2 {
-// //     font-size: 56px;
-// //   }
-
-// //   .score-meta {
-// //     display: grid;
-
-// //     grid-template-columns:
-// //       1fr 1fr;
-// //   }
-
-// //   .score-meta div:last-child {
-// //     grid-column: span 2;
-// //   }
-
-// //   .run-buttons {
-// //     grid-template-columns:
-// //       repeat(3, 1fr);
-
-// //     gap: 8px;
-// //   }
-
-// //   .run-button {
-// //     height: 58px;
-// //   }
-
-// //   .special-buttons {
-// //     grid-template-columns: 1fr;
-// //   }
-
-// //   .exception-preview {
-// //     grid-template-columns: 1fr;
-// //   }
-
-// //   .exception-preview > div:first-child {
-// //     grid-column: auto;
-// //   }
-
-// //   .history-row {
-// //     gap: 9px;
-// //   }
-// // }
-
-// // /* =========================================================
-// //    REDUCED MOTION
-// // ========================================================= */
-
-// // @media (prefers-reduced-motion: reduce) {
-// //   *,
-// //   *::before,
-// //   *::after {
-// //     animation-duration: 0.01ms !important;
-// //     animation-iteration-count: 1 !important;
-// //     transition-duration: 0.01ms !important;
-// //     scroll-behavior: auto !important;
-// //   }
-// // }
-
-// // @media (max-width: 700px) {
-// //   .completed-result-banner {
-// //     align-items: flex-start;
-// //     flex-wrap: wrap;
-// //   }
-
-// //   .completed-result-content {
-// //     min-width: calc(100% - 70px);
-// //   }
-
-// //   .completed-result-banner .secondary-action-button {
-// //     width: 100%;
-// //     justify-content: center;
-// //   }
-
-// //   .final-score-card {
-// //     grid-template-columns: 1fr;
-// //     gap: 16px;
-// //   }
-
-// //   .final-score-team:first-child,
-// //   .final-score-team:last-child {
-// //     text-align: center;
-// //   }
-
-// //   .final-score-vs {
-// //     display: none;
-// //   }
-// // }
-
-// // /* =========================================================
-// //    MYVSCRIC — PREMIUM BROADCAST SKIN
-// //    Visual-only overrides; existing scoring logic is unchanged.
-// // ========================================================= */
-// // .scoreboard-page {
-// //   --sb-bg: #080d18;
-// //   --sb-card: rgba(17, 27, 44, .88);
-// //   --sb-card-2: rgba(22, 35, 54, .96);
-// //   --sb-border: rgba(148, 163, 184, .16);
-// //   --sb-text: #f8fafc;
-// //   --sb-muted: #9aaac0;
-// //   --sb-green: #b7f34a;
-// //   --sb-green-2: #83d52a;
-// //   --sb-green-soft: rgba(183, 243, 74, .12);
-// //   background:
-// //     radial-gradient(ellipse at 50% -12%, rgba(46, 90, 148, .28), transparent 48%),
-// //     radial-gradient(ellipse at 0% 35%, rgba(183, 243, 74, .06), transparent 32%),
-// //     linear-gradient(145deg, #070b13 0%, #0b1423 52%, #080d18 100%);
-// //   color: var(--sb-text);
-// //   letter-spacing: .01em;
-// // }
-// // .scoreboard-page::before { opacity: .13; background-size: 54px 54px; }
-
-// // .scoreboard-header {
-// //   background: rgba(7, 12, 22, .88);
-// //   border-bottom-color: rgba(183, 243, 74, .16);
-// //   box-shadow: 0 12px 40px rgba(0,0,0,.25);
-// // }
-// // .page-brand h1, .header-title, .scoreboard-header h1 {
-// //   letter-spacing: -.045em;
-// // }
-// // .back-button, .scoreboard-header button {
-// //   transition: transform .2s ease, border-color .2s ease, background .2s ease, box-shadow .2s ease;
-// // }
-// // .back-button:hover, .scoreboard-header button:hover {
-// //   border-color: rgba(183, 243, 74, .48);
-// //   box-shadow: 0 0 0 3px rgba(183, 243, 74, .07);
-// //   transform: translateY(-1px);
-// // }
-
-// // .match-scorecard, .current-over-card, .full-scorecard,
-// // .score-panel, .score-controls, .players-card, .match-controls-card,
-// // .history-card, .exception-panel, .completed-result-banner,
-// // .final-score-card, .score-hero, .innings-card {
-// //   border: 1px solid rgba(148, 163, 184, .16);
-// //   border-radius: 22px;
-// //   background: linear-gradient(145deg, rgba(21, 33, 52, .96), rgba(11, 19, 32, .97));
-// //   box-shadow: 0 18px 48px rgba(0, 0, 0, .24), inset 0 1px 0 rgba(255,255,255,.035);
-// // }
-// // .match-scorecard, .current-over-card, .full-scorecard {
-// //   backdrop-filter: blur(14px);
-// // }
-// // .score-hero {
-// //   position: relative;
-// //   overflow: hidden;
-// //   border-color: rgba(183, 243, 74, .25);
-// //   background:
-// //     radial-gradient(circle at 88% 12%, rgba(183, 243, 74, .13), transparent 30%),
-// //     linear-gradient(120deg, #14263a 0%, #0d1929 56%, #101d2d 100%);
-// // }
-// // .score-hero::after {
-// //   content: "";
-// //   position: absolute;
-// //   width: 220px;
-// //   height: 220px;
-// //   right: -95px;
-// //   top: -115px;
-// //   border: 1px solid rgba(183, 243, 74, .13);
-// //   border-radius: 50%;
-// //   box-shadow: 0 0 0 22px rgba(183, 243, 74, .025), 0 0 0 48px rgba(183, 243, 74, .02);
-// //   pointer-events: none;
-// // }
-// // .score-hero h2 {
-// //   color: #f8fafc;
-// //   font-weight: 850;
-// //   letter-spacing: -.065em;
-// //   text-shadow: 0 5px 25px rgba(0,0,0,.22);
-// // }
-// // .score-hero .live-badge, .live-badge, .scorecard-status {
-// //   border: 1px solid rgba(183, 243, 74, .28);
-// //   background: rgba(183, 243, 74, .10);
-// //   color: #d7ff8b;
-// // }
-// // .score-meta > div, .score-stat, .player-card, .batsman-card, .bowler-card {
-// //   border-color: rgba(148, 163, 184, .14);
-// //   background: rgba(5, 12, 23, .34);
-// //   border-radius: 15px;
-// // }
-// // .score-meta strong, .score-stat strong { color: #f8fafc; }
-
-// // button, .run-button, .special-button, .action-button,
-// // .primary-action-button, .secondary-action-button {
-// //   font-weight: 750;
-// //   letter-spacing: .005em;
-// //   transition: transform .16s ease, box-shadow .16s ease, filter .16s ease, border-color .16s ease;
-// // }
-// // button:hover, .run-button:hover, .special-button:hover,
-// // .action-button:hover, .primary-action-button:hover, .secondary-action-button:hover {
-// //   filter: brightness(1.08);
-// // }
-// // button:active, .run-button:active, .special-button:active,
-// // .action-button:active, .primary-action-button:active, .secondary-action-button:active {
-// //   transform: translateY(1px) scale(.99);
-// // }
-// // .run-button {
-// //   border: 1px solid rgba(183, 243, 74, .22);
-// //   background: linear-gradient(145deg, #23384a, #17283a);
-// //   color: #f8fafc;
-// //   box-shadow: inset 0 1px 0 rgba(255,255,255,.05);
-// // }
-// // .run-button:hover {
-// //   border-color: rgba(183, 243, 74, .62);
-// //   box-shadow: 0 8px 24px rgba(0,0,0,.2), 0 0 0 3px rgba(183,243,74,.06);
-// // }
-// // .primary-action-button, .start-match-button, .save-button {
-// //   background: linear-gradient(135deg, #c7ff68, #8edb34);
-// //   color: #14210a;
-// //   border: 1px solid rgba(225, 255, 184, .65);
-// //   box-shadow: 0 8px 24px rgba(142, 219, 52, .15);
-// // }
-// // .secondary-action-button {
-// //   background: rgba(148, 163, 184, .08);
-// //   border: 1px solid rgba(148, 163, 184, .2);
-// //   color: #dce6f4;
-// // }
-// // input, select, textarea {
-// //   background-color: #0b1524 !important;
-// //   color: #edf4ff !important;
-// //   border-color: rgba(148, 163, 184, .24) !important;
-// //   border-radius: 12px !important;
-// //   outline: none;
-// // }
-// // input:focus, select:focus, textarea:focus {
-// //   border-color: rgba(183, 243, 74, .65) !important;
-// //   box-shadow: 0 0 0 3px rgba(183, 243, 74, .09) !important;
-// // }
-// // .scorecard-title-row, .current-over-header {
-// //   padding-bottom: 16px;
-// //   border-bottom: 1px solid rgba(148, 163, 184, .13);
-// // }
-// // .scorecard-eyebrow, .eyebrow, .section-eyebrow {
-// //   color: #b7f34a;
-// //   letter-spacing: .16em;
-// //   font-weight: 800;
-// // }
-// // .scorecard-table-heading, .scorecard-bowling-heading, .scorecard-fow-heading {
-// //   color: #9eafc5;
-// //   background: rgba(4, 10, 19, .38);
-// //   border-radius: 10px;
-// // }
-// // .scorecard-batting-row, .scorecard-bowling-row, .scorecard-fow-row,
-// // .scorecard-summary-row {
-// //   border-bottom-color: rgba(148, 163, 184, .12);
-// // }
-// // .scorecard-batting-row:hover, .scorecard-bowling-row:hover, .scorecard-fow-row:hover {
-// //   background: rgba(183, 243, 74, .035);
-// // }
-// // .scorecard-total-row {
-// //   border: 1px solid rgba(183, 243, 74, .22);
-// //   border-radius: 12px;
-// //   background: rgba(183, 243, 74, .075);
-// //   color: #e4ffba;
-// // }
-// // .batting-now { color: #b7f34a; }
-// // .ball-result {
-// //   border: 1px solid rgba(148, 163, 184, .18);
-// //   background: linear-gradient(145deg, #223248, #152235);
-// //   color: #e8f0fb;
-// //   box-shadow: 0 5px 14px rgba(0,0,0,.16);
-// // }
-// // .ball-result.ball-extra {
-// //   border-color: rgba(250, 204, 21, .55);
-// //   background: rgba(250, 204, 21, .09);
-// // }
-// // .ball-result.ball-wicket {
-// //   border-color: rgba(248, 113, 113, .65);
-// //   background: rgba(239, 68, 68, .13);
-// // }
-// // .completed-result-banner {
-// //   border-color: rgba(183, 243, 74, .24);
-// //   background: linear-gradient(110deg, rgba(35, 56, 38, .8), rgba(15, 28, 34, .94));
-// // }
-// // .loading-overlay { backdrop-filter: blur(12px); }
-// // .loading-card {
-// //   border-color: rgba(183, 243, 74, .24);
-// //   background: linear-gradient(145deg, #17263a, #0a1220);
-// // }
-
-// // @media (max-width: 700px) {
-// //   .scoreboard-header { backdrop-filter: none; }
-// //   .match-scorecard, .current-over-card, .full-scorecard,
-// //   .score-panel, .score-controls, .players-card, .match-controls-card,
-// //   .history-card, .exception-panel, .completed-result-banner,
-// //   .final-score-card, .score-hero, .innings-card {
-// //     border-radius: 17px;
-// //   }
-// // }
-// // @media (prefers-reduced-motion: reduce) {
-// //   .scoreboard-page *,
-// //    .scoreboard-page *::before, .scoreboard-page *::after {
-// //     transition: none !important;
-// //     animation: none !important;
-// //   }
-// // }
-// // `}
-// //       </style>
-// //     </div>
-// //   );
-// // }
-
-// import { useEffect, useMemo, useState } from "react";
-// import { useNavigate } from "react-router-dom";
-// import {
-//   ArrowLeft,
-//   ChevronDown,
-//   CircleDot,
-//   Clock3,
-//   Flag,
-//   History,
-//   LogOut,
-//   Play,
-//   RotateCcw,
-//   Save,
-//   ShieldAlert,
-//   Trophy,
-//   User,
-//   Users,
-//   X,
-//   Zap,
-// } from "lucide-react";
-
-// import {
-//   inningsAPI,
-//   matchAPI,
-//   playerAPI,
-//   scoreAPI,
-//   tournamentAPI,
-// } from "../services/api";
-
-// /* =========================================================
-//    HELPERS
-// ========================================================= */
-
-// const getStoredRole = () => {
-//   try {
-//     const user = JSON.parse(localStorage.getItem("user") || "{}");
-
-//     return String(
-//       user?.role || user?.userRole || user?.authorities?.[0]?.authority || "",
-//     )
-//       .replace("ROLE_", "")
-//       .toUpperCase();
-//   } catch {
-//     return "";
-//   }
-// };
-
-// const canManageScores = () => {
-//   return ["ADMIN", "ORGANIZER", "SCORER"].includes(getStoredRole());
-// };
-
-// const emptyBatsman = {
-//   name: "",
-//   runs: 0,
-//   balls: 0,
-//   fours: 0,
-//   sixes: 0,
-// };
-
-// const emptyBowler = {
-//   name: "",
-//   runs: 0,
-//   wickets: 0,
-//   balls: 0,
-// };
-
-// const emptyScore = {
-//   teamName: "",
-//   runs: 0,
-//   wickets: 0,
-//   balls: 0,
-//   overs: "0.0",
-//   target: null,
-//   striker: { ...emptyBatsman },
-//   nonStriker: { ...emptyBatsman },
-//   bowler: { ...emptyBowler },
-// };
-
-// const normalizeResponse = (response) => {
-//   return response?.data ?? response ?? {};
-// };
-
-// const getMatchId = (match) => {
-//   return match?.id ?? match?.matchId;
-// };
-
-// const getTournamentId = (match) => {
-//   return (
-//     match?.tournamentId ??
-//     match?.tournamentID ??
-//     match?.tournament?.id ??
-//     match?.tournament?.tournamentId
-//   );
-// };
-
-// const getMatchStatus = (match) => {
-//   return String(match?.status || "").toUpperCase();
-// };
-
-// const getTournamentName = (tournament) => {
-//   return (
-//     tournament?.name ||
-//     tournament?.tournamentName ||
-//     tournament?.tournament_name ||
-//     tournament?.shortName ||
-//     "Unnamed tournament"
-//   );
-// };
-
-// const getTeamId = (match, side) => {
-//   const team =
-//     side === 1
-//       ? match?.team1 || match?.teamA || match?.homeTeam
-//       : match?.team2 || match?.teamB || match?.awayTeam;
-
-//   return (
-//     team?.id ||
-//     (side === 1
-//       ? match?.team1Id || match?.teamAId || match?.homeTeamId
-//       : match?.team2Id || match?.teamBId || match?.awayTeamId)
-//   );
-// };
-
-// const getTeamName = (match, side) => {
-//   if (!match) return "";
-
-//   if (side === 1) {
-//     return (
-//       match?.team1?.name ||
-//       match?.team1?.teamName ||
-//       match?.teamA?.name ||
-//       match?.teamA?.teamName ||
-//       match?.team1Name ||
-//       match?.teamAName ||
-//       match?.homeTeam?.name ||
-//       match?.homeTeam?.teamName ||
-//       match?.homeTeamName ||
-//       "Team 1"
-//     );
-//   }
-
-//   return (
-//     match?.team2?.name ||
-//     match?.team2?.teamName ||
-//     match?.teamB?.name ||
-//     match?.teamB?.teamName ||
-//     match?.team2Name ||
-//     match?.teamBName ||
-//     match?.awayTeam?.name ||
-//     match?.awayTeam?.teamName ||
-//     match?.awayTeamName ||
-//     "Team 2"
-//   );
-// };
-
-// const getMatchName = (match) => {
-//   const explicitName = match?.name || match?.matchName;
-
-//   if (explicitName) {
-//     return explicitName;
-//   }
-
-//   return `${getTeamName(match, 1)} vs ${getTeamName(match, 2)}`;
-// };
-
-// const getWinnerFromMatch = (match) => {
-//   if (match?.winner) return match.winner;
-
-//   const result = String(match?.result || "").trim();
-
-//   const winnerMatch = result.match(/^(.*?)\s+won by\s+/i);
-
-//   return winnerMatch?.[1]?.trim() || null;
-// };
-
-// const buildMatchUpdatePayload = (match, overrides = {}) => ({
-//   name: match?.name || getMatchName(match),
-//   tournamentId: getTournamentId(match) ? Number(getTournamentId(match)) : null,
-//   teamAId: getTeamId(match, 1) ? Number(getTeamId(match, 1)) : null,
-//   teamBId: getTeamId(match, 2) ? Number(getTeamId(match, 2)) : null,
-//   matchDate: match?.matchDate || null,
-//   time: match?.time || null,
-//   venue: match?.venue || null,
-//   matchType: match?.matchType || null,
-//   overs: match?.overs ?? null,
-//   status: overrides.status ?? match?.status ?? "SCHEDULED",
-//   team1Score: overrides.team1Score ?? match?.team1Score ?? null,
-//   team2Score: overrides.team2Score ?? match?.team2Score ?? null,
-//   result: overrides.result ?? match?.result ?? null,
-//   toss: match?.toss || null,
-// });
-
-// const normalizeMatch = (match) => ({
-//   ...match,
-//   tournamentId: getTournamentId(match),
-//   name: getMatchName(match),
-// });
-
-// const getBallCount = (overs) => {
-//   if (typeof overs === "number") {
-//     const whole = Math.floor(overs);
-//     const decimal = Math.round((overs - whole) * 10);
-
-//     return whole * 6 + decimal;
-//   }
-
-//   if (typeof overs === "string" && overs.includes(".")) {
-//     const [over, ball] = overs.split(".");
-//     return Number(over || 0) * 6 + Number(ball || 0);
-//   }
-
-//   return 0;
-// };
-
-// const formatOvers = (balls) => {
-//   const numericBalls = Number(balls || 0);
-
-//   return `${Math.floor(numericBalls / 6)}.${numericBalls % 6}`;
-// };
-
-// /* =========================================================
-//    COMPONENT
-// ========================================================= */
-
-// export default function Scoreboard() {
-//   const navigate = useNavigate();
-//   /* =========================================================
-//    FULL CRICKET SCORECARD
-// ========================================================= */
-
-//   const MatchScorecard = ({
-//     history = [],
-//     score,
-//     selectedMatch,
-//     strikerName,
-//     nonStrikerName,
-//   }) => {
-//     const number = (value) => {
-//       const n = Number(value);
-//       return Number.isFinite(n) ? n : 0;
-//     };
-
-//     const formatSR = (runs, balls) => {
-//       const r = number(runs);
-//       const b = number(balls);
-
-//       return b > 0 ? ((r / b) * 100).toFixed(2) : "0.00";
-//     };
-
-//     const formatEconomy = (runs, balls) => {
-//       const r = number(runs);
-//       const b = number(balls);
-
-//       return b > 0 ? (r / (b / 6)).toFixed(2) : "0.00";
-//     };
-
-//     const formatBowlerOvers = (balls) => {
-//       const b = number(balls);
-
-//       return `${Math.floor(b / 6)}.${b % 6}`;
-//     };
-
-//     const getWicketType = (ball) =>
-//       String(ball?.wicketType || ball?.dismissalType || "WICKET").toUpperCase();
-
-//     const getDismissalText = (ball) => {
-//       if (!ball?.wicket) return "not out";
-
-//       const type = getWicketType(ball);
-//       const bowler = ball?.bowler || "—";
-//       const description = String(ball?.description || "").trim();
-
-//       switch (type) {
-//         case "BOWLED":
-//           return `b ${bowler}`;
-
-//         case "CAUGHT":
-//           return description
-//             ? `c ${description} b ${bowler}`
-//             : `c — b ${bowler}`;
-
-//         case "STUMPED":
-//           return description
-//             ? `st ${description} b ${bowler}`
-//             : `st — b ${bowler}`;
-
-//         case "LBW":
-//           return `lbw b ${bowler}`;
-
-//         case "HIT_WICKET":
-//           return `hit wicket b ${bowler}`;
-
-//         case "RUN_OUT":
-//           return description ? `run out (${description})` : "run out";
-
-//         default:
-//           return description
-//             ? `${type.toLowerCase()} (${description})`
-//             : `b ${bowler}`;
-//       }
-//     };
-
-//     /* =======================================================
-//      BATTING
-//   ======================================================= */
-
-//     const battingRows = useMemo(() => {
-//       const map = new Map();
-
-//       history.forEach((ball) => {
-//         const batter = String(ball?.striker || "").trim();
-
-//         if (!batter) return;
-
-//         if (!map.has(batter)) {
-//           map.set(batter, {
-//             name: batter,
-//             runs: 0,
-//             balls: 0,
-//             fours: 0,
-//             sixes: 0,
-//             wicket: false,
-//             dismissal: "not out",
-//           });
-//         }
-
-//         const row = map.get(batter);
-
-//         const batsmanRuns = number(ball?.batsmanRuns);
-
-//         const legalBall = Boolean(ball?.legalBall);
-
-//         row.runs += batsmanRuns;
-
-//         if (legalBall) {
-//           row.balls += 1;
-//         }
-
-//         if (batsmanRuns === 4) {
-//           row.fours += 1;
-//         }
-
-//         if (batsmanRuns === 6) {
-//           row.sixes += 1;
-//         }
-
-//         if (ball?.wicket) {
-//           row.wicket = true;
-//           row.dismissal = getDismissalText(ball);
-//         }
-//       });
-
-//       [strikerName, nonStrikerName].forEach((name) => {
-//         const batter = String(name || "").trim();
-
-//         if (!batter) return;
-
-//         if (!map.has(batter)) {
-//           map.set(batter, {
-//             name: batter,
-//             runs: 0,
-//             balls: 0,
-//             fours: 0,
-//             sixes: 0,
-//             wicket: false,
-//             dismissal: "not out",
-//           });
-//         }
-//       });
-
-//       return Array.from(map.values());
-//     }, [history, strikerName, nonStrikerName]);
-
-//     /* =======================================================
-//      EXTRAS
-//   ======================================================= */
-
-//     const extras = useMemo(() => {
-//       let total = 0;
-//       let wides = 0;
-//       let noBalls = 0;
-//       let byes = 0;
-//       let legByes = 0;
-
-//       history.forEach((ball) => {
-//         const teamRuns = number(ball?.teamRuns);
-//         const batsmanRuns = number(ball?.batsmanRuns);
-
-//         const extraRuns = Math.max(0, teamRuns - batsmanRuns);
-
-//         const label = String(ball?.label || "").toUpperCase();
-
-//         total += extraRuns;
-
-//         if (label.startsWith("WD")) {
-//           wides += extraRuns;
-//         } else if (label.startsWith("NB")) {
-//           noBalls += Math.max(1, extraRuns);
-//         } else if (label.includes("BYE") || label.startsWith("B")) {
-//           byes += extraRuns;
-//         } else if (label.includes("LEG") || label.startsWith("LB")) {
-//           legByes += extraRuns;
-//         }
-//       });
-
-//       return {
-//         total,
-//         wides,
-//         noBalls,
-//         byes,
-//         legByes,
-//       };
-//     }, [history]);
-
-//     /* =======================================================
-//      BOWLING
-//   ======================================================= */
-
-//     const bowlingRows = useMemo(() => {
-//       const map = new Map();
-
-//       history.forEach((ball) => {
-//         const bowler = String(ball?.bowler || "").trim();
-
-//         if (!bowler) return;
-
-//         if (!map.has(bowler)) {
-//           map.set(bowler, {
-//             name: bowler,
-//             balls: 0,
-//             runs: 0,
-//             wickets: 0,
-//             noBalls: 0,
-//             wides: 0,
-//             maidens: 0,
-//           });
-//         }
-
-//         const row = map.get(bowler);
-
-//         const teamRuns = number(ball?.teamRuns);
-
-//         row.runs += teamRuns;
-
-//         if (ball?.legalBall) {
-//           row.balls += 1;
-//         }
-
-//         const label = String(ball?.label || "").toUpperCase();
-
-//         if (label.startsWith("WD")) {
-//           row.wides += Math.max(1, teamRuns);
-//         }
-
-//         if (label.startsWith("NB")) {
-//           row.noBalls += 1;
-//         }
-
-//         /*
-//          * Run out is not credited as a bowler wicket.
-//          */
-//         if (ball?.wicket && getWicketType(ball) !== "RUN_OUT") {
-//           row.wickets += 1;
-//         }
-//       });
-
-//       /*
-//        * Maiden calculation per completed six-ball over.
-//        */
-//       const overMap = new Map();
-
-//       history.forEach((ball) => {
-//         if (!ball?.legalBall) return;
-
-//         const bowler = String(ball?.bowler || "").trim();
-
-//         if (!bowler) return;
-
-//         const legalBefore = history
-//           .slice(0, history.indexOf(ball))
-//           .filter(
-//             (item) =>
-//               item?.legalBall && String(item?.bowler || "").trim() === bowler,
-//           ).length;
-
-//         const overNumber = Math.floor(legalBefore / 6);
-
-//         const key = `${bowler}-${overNumber}`;
-
-//         if (!overMap.has(key)) {
-//           overMap.set(key, {
-//             bowler,
-//             overNumber,
-//             balls: 0,
-//             runs: 0,
-//           });
-//         }
-
-//         const over = overMap.get(key);
-
-//         over.balls += 1;
-//         over.runs += number(ball?.teamRuns);
-//       });
-
-//       const rows = Array.from(map.values());
-
-//       rows.forEach((row) => {
-//         row.maidens = Array.from(overMap.values()).filter(
-//           (over) =>
-//             over.bowler === row.name && over.balls === 6 && over.runs === 0,
-//         ).length;
-//       });
-
-//       return rows.map((row) => ({
-//         ...row,
-//         overs: formatBowlerOvers(row.balls),
-//         economy: formatEconomy(row.runs, row.balls),
-//       }));
-//     }, [history]);
-
-//     /* =======================================================
-//      FALL OF WICKETS
-//   ======================================================= */
-
-//     const fallOfWickets = useMemo(() => {
-//       const result = [];
-
-//       let totalRuns = 0;
-//       let legalBalls = 0;
-//       let wicketNumber = 0;
-
-//       history.forEach((ball) => {
-//         totalRuns += number(ball?.teamRuns);
-
-//         if (ball?.legalBall) {
-//           legalBalls += 1;
-//         }
-
-//         if (ball?.wicket) {
-//           wicketNumber += 1;
-
-//           result.push({
-//             number: wicketNumber,
-//             batsman: ball?.striker || "Unknown",
-//             score: `${totalRuns}-${wicketNumber}`,
-//             over: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-//             bowler: ball?.bowler || "—",
-//             dismissal: getDismissalText(ball),
-//           });
-//         }
-//       });
-
-//       return result;
-//     }, [history]);
-
-//     /* =======================================================
-//      TEAM
-//   ======================================================= */
-
-//     const battingTeam =
-//       score?.teamName || getTeamName(selectedMatch, 1) || "Batting Team";
-
-//     return (
-//       <section className="full-scorecard">
-//         {/* HEADER */}
-
-//         <div className="scorecard-title-row">
-//           <div>
-//             <span className="scorecard-eyebrow">MATCH SCORECARD</span>
-
-//             <h3>{battingTeam}</h3>
-//           </div>
-
-//           <div className="scorecard-status">{score?.overs || "0.0"} OVERS</div>
-//         </div>
-
-//         {/* =================================================
-//           BATTING
-//       ================================================= */}
-
-//         <div className="scorecard-table-section">
-//           <div className="scorecard-table-heading">
-//             <span>Batter</span>
-
-//             <div className="scorecard-heading-stats">
-//               <span>R</span>
-//               <span>B</span>
-//               <span>4s</span>
-//               <span>6s</span>
-//               <span>SR</span>
-//             </div>
-//           </div>
-
-//           {battingRows.length === 0 ? (
-//             <div className="scorecard-empty-row">No batting data yet</div>
-//           ) : (
-//             battingRows.map((batter) => {
-//               const isCurrent =
-//                 batter.name === strikerName || batter.name === nonStrikerName;
-
-//               return (
-//                 <div
-//                   key={batter.name}
-//                   className={`scorecard-batting-row ${
-//                     batter.wicket ? "scorecard-dismissed" : ""
-//                   }`}
-//                 >
-//                   <div className="scorecard-batter-main">
-//                     <div className="scorecard-batter-name">
-//                       <strong>{batter.name}</strong>
-
-//                       {isCurrent && !batter.wicket && (
-//                         <span className="batting-now">●</span>
-//                       )}
-//                     </div>
-
-//                     <div
-//                       className={`scorecard-dismissal ${
-//                         batter.wicket ? "dismissal-out" : ""
-//                       }`}
-//                     >
-//                       {batter.dismissal}
-//                     </div>
-//                   </div>
-
-//                   <div className="scorecard-batting-stats">
-//                     <strong>{batter.runs}</strong>
-
-//                     <span>{batter.balls}</span>
-
-//                     <span>{batter.fours}</span>
-
-//                     <span>{batter.sixes}</span>
-
-//                     <span>{formatSR(batter.runs, batter.balls)}</span>
-//                   </div>
-//                 </div>
-//               );
-//             })
-//           )}
-
-//           {/* EXTRAS */}
-
-//           <div className="scorecard-summary-row">
-//             <strong>Extras</strong>
-
-//             <span>
-//               {extras.total} ( b {extras.byes}, lb {extras.legByes}, w{" "}
-//               {extras.wides}, nb {extras.noBalls})
-//             </span>
-//           </div>
-
-//           {/* TOTAL */}
-
-//           <div className="scorecard-total-row">
-//             <strong>Total</strong>
-
-//             <strong>
-//               {number(score?.runs)}-{number(score?.wickets)} (
-//               {score?.overs || "0.0"})
-//             </strong>
-//           </div>
-
-//           {/* DID NOT BAT */}
-
-//           <div className="scorecard-did-not-bat">
-//             <strong>Did not Bat</strong>
-
-//             <span>No unused batting players loaded</span>
-//           </div>
-//         </div>
-
-//         {/* =================================================
-//           LAST WICKET
-//       ================================================= */}
-
-//         {fallOfWickets.length > 0 && (
-//           <div className="scorecard-latest-wicket">
-//             <div className="latest-wicket-left">
-//               <span>LAST WICKET</span>
-
-//               <strong>{fallOfWickets[fallOfWickets.length - 1].batsman}</strong>
-
-//               <small>{fallOfWickets[fallOfWickets.length - 1].dismissal}</small>
-//             </div>
-
-//             <div className="latest-wicket-arrow">→</div>
-
-//             <div className="latest-wicket-right">
-//               <span>BOWLER</span>
-
-//               <strong>{fallOfWickets[fallOfWickets.length - 1].bowler}</strong>
-
-//               <small>Wicket delivery</small>
-//             </div>
-//           </div>
-//         )}
-
-//         {/* =================================================
-//           BOWLING
-//       ================================================= */}
-
-//         <div className="scorecard-table-section">
-//           <div className="scorecard-section-title">Bowling</div>
-
-//           <div className="scorecard-bowling-heading">
-//             <span>Bowler</span>
-
-//             <div>
-//               <span>O</span>
-//               <span>M</span>
-//               <span>R</span>
-//               <span>W</span>
-//               <span>NB</span>
-//               <span>WD</span>
-//               <span>ECO</span>
-//             </div>
-//           </div>
-
-//           {bowlingRows.length === 0 ? (
-//             <div className="scorecard-empty-row">No bowling data yet</div>
-//           ) : (
-//             bowlingRows.map((bowler) => (
-//               <div key={bowler.name} className="scorecard-bowling-row">
-//                 <strong>{bowler.name}</strong>
-
-//                 <div>
-//                   <span>{bowler.overs}</span>
-
-//                   <span>{bowler.maidens}</span>
-
-//                   <span>{bowler.runs}</span>
-
-//                   <span className={bowler.wickets > 0 ? "bowler-wickets" : ""}>
-//                     {bowler.wickets}
-//                   </span>
-
-//                   <span>{bowler.noBalls}</span>
-
-//                   <span>{bowler.wides}</span>
-
-//                   <span>{bowler.economy}</span>
-//                 </div>
-//               </div>
-//             ))
-//           )}
-//         </div>
-
-//         {/* =================================================
-//           FALL OF WICKETS
-//       ================================================= */}
-
-//         <div className="scorecard-table-section">
-//           <div className="scorecard-section-title">Fall of Wickets</div>
-
-//           <div className="scorecard-fow-heading">
-//             <span>Batsman</span>
-//             <span>Score</span>
-//             <span>Over</span>
-//           </div>
-
-//           {fallOfWickets.length === 0 ? (
-//             <div className="scorecard-empty-row">No wickets yet</div>
-//           ) : (
-//             fallOfWickets.map((wicket) => (
-//               <div
-//                 key={`${wicket.batsman}-${wicket.number}`}
-//                 className="scorecard-fow-row"
-//               >
-//                 <div>
-//                   <strong>{wicket.batsman}</strong>
-
-//                   <small>{wicket.dismissal}</small>
-//                 </div>
-
-//                 <strong>{wicket.score}</strong>
-
-//                 <span>{wicket.over}</span>
-//               </div>
-//             ))
-//           )}
-//         </div>
-//       </section>
-//     );
-//   };
-
-//   /* -------------------------------------------------------
-//      MATCH STATE
-//   ------------------------------------------------------- */
-
-//   const [matches, setMatches] = useState([]);
-//   const [tournaments, setTournaments] = useState([]);
-//   const [selectedTournamentId, setSelectedTournamentId] = useState("");
-//   const [selectedMatch, setSelectedMatch] = useState(null);
-//   const [matchId, setMatchId] = useState("");
-//   const [currentInningsId, setCurrentInningsId] = useState(null);
-
-//   const [loading, setLoading] = useState(false);
-//   const [saving, setSaving] = useState(false);
-
-//   const [error, setError] = useState("");
-//   const [lastAction, setLastAction] = useState("");
-
-//   /* -------------------------------------------------------
-//      SCORE STATE
-//   ------------------------------------------------------- */
-
-//   const [score, setScore] = useState(emptyScore);
-
-//   const [strikerName, setStrikerName] = useState("");
-//   const [nonStrikerName, setNonStrikerName] = useState("");
-//   const [bowlerName, setBowlerName] = useState("");
-//   const [nextBowlerName, setNextBowlerName] = useState("");
-//   const [registeredPlayers, setRegisteredPlayers] = useState([]);
-//   const [playersLoading, setPlayersLoading] = useState(false);
-
-//   const [currentOverBalls, setCurrentOverBalls] = useState([]);
-//   const [history, setHistory] = useState([]);
-
-//   const [selectedRuns, setSelectedRuns] = useState(0);
-
-//   /* -------------------------------------------------------
-//      MATCH STATUS
-//   ------------------------------------------------------- */
-
-//   const [inningsCompleted, setInningsCompleted] = useState(false);
-//   const [matchCompleted, setMatchCompleted] = useState(false);
-//   const [bowlerChangeRequired, setBowlerChangeRequired] = useState(false);
-
-//   const [matchResult, setMatchResult] = useState(null);
-//   const [firstInningsRuns, setFirstInningsRuns] = useState(null);
-//   const [superOverActive, setSuperOverActive] = useState(false);
-//   const [superOverInningsNumber, setSuperOverInningsNumber] = useState(0);
-//   const [superOverFirstRuns, setSuperOverFirstRuns] = useState(null);
-
-//   const [showCompletedMatchList, setShowCompletedMatchList] = useState(false);
-
-//   /* -------------------------------------------------------
-//      MANUAL EXCEPTION STATE
-//   ------------------------------------------------------- */
-
-//   const [showExceptionPanel, setShowExceptionPanel] = useState(false);
-
-//   const [exceptionType, setExceptionType] = useState("NO_BALL");
-
-//   const [exceptionRuns, setExceptionRuns] = useState(0);
-
-//   const [exceptionWicket, setExceptionWicket] = useState(false);
-
-//   const [exceptionWicketType, setExceptionWicketType] = useState("RUN_OUT");
-
-//   const [exceptionDescription, setExceptionDescription] = useState("");
-
-//   /* -------------------------------------------------------
-//      PERMISSION
-//   ------------------------------------------------------- */
-
-//   const canUpdate = useMemo(() => canManageScores(), []);
-
-//   /* =======================================================
-//      LOAD MATCHES
-//   ======================================================= */
-
-//   const loadMatches = async () => {
-//     try {
-//       setLoading(true);
-//       setError("");
-
-//       if (!selectedTournamentId) {
-//         setMatches([]);
-//         return;
-//       }
-
-//       const response = await matchAPI.getAll();
-//       const data = normalizeResponse(response);
-
-//       const allMatches = (
-//         Array.isArray(data)
-//           ? data
-//           : data?.data || data?.content || data?.matches || []
-//       ).map(normalizeMatch);
-
-//       const list = allMatches.filter(
-//         (match) =>
-//           String(getTournamentId(match)) === String(selectedTournamentId),
-//       );
-
-//       setMatches(list);
-//     } catch (err) {
-//       console.error("LOAD MATCHES ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to load matches.",
-//       );
-//     } finally {
-//       setLoading(false);
-//     }
-//   };
-
-//   const loadTournaments = async () => {
-//     const response = await tournamentAPI.getAll();
-//     const data = normalizeResponse(response);
-//     const list = Array.isArray(data)
-//       ? data
-//       : data?.data || data?.content || data?.tournaments || [];
-
-//     setTournaments(
-//       list
-//         .filter((tournament) => tournament?.id)
-//         .map((tournament) => ({
-//           ...tournament,
-//           name: getTournamentName(tournament),
-//         })),
-//     );
-//   };
-
-//   useEffect(() => {
-//     loadTournaments().catch((err) => {
-//       console.error("LOAD TOURNAMENTS ERROR:", err);
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to load tournaments.",
-//       );
-//     });
-//   }, []);
-
-//   useEffect(() => {
-//     setSelectedMatch(null);
-//     setMatchId("");
-//     resetScoreboardUI();
-
-//     if (selectedTournamentId) {
-//       loadMatches();
-//     } else {
-//       setMatches([]);
-//     }
-//   }, [selectedTournamentId]);
-
-//   /* =======================================================
-//      LOAD REGISTERED PLAYERS FOR THIS MATCH
-//   ======================================================= */
-//   useEffect(() => {
-//     let cancelled = false;
-//     const loadPlayers = async () => {
-//       if (!selectedMatch) {
-//         setRegisteredPlayers([]);
-//         return;
-//       }
-//       try {
-//         setPlayersLoading(true);
-//         const response = await playerAPI.getAll();
-//         const data = normalizeResponse(response);
-//         const rows = Array.isArray(data)
-//           ? data
-//           : data?.data || data?.content || data?.players || [];
-//         if (!cancelled) setRegisteredPlayers(rows.filter(Boolean));
-//       } catch (err) {
-//         console.error("LOAD REGISTERED PLAYERS ERROR:", err);
-//         if (!cancelled) setRegisteredPlayers([]);
-//       } finally {
-//         if (!cancelled) setPlayersLoading(false);
-//       }
-//     };
-//     loadPlayers();
-//     return () => {
-//       cancelled = true;
-//     };
-//   }, [selectedMatch?.id, selectedMatch?.matchId]);
-
-//   const normalizePlayerOption = (player) => ({
-//     id: player?.id ?? player?.playerId ?? player?.player_id ?? player?.name,
-//     name: String(
-//       player?.name || player?.playerName || player?.fullName || "",
-//     ).trim(),
-//     teamId:
-//       player?.teamId ??
-//       player?.team?.id ??
-//       player?.team_id ??
-//       player?.team?.teamId,
-//     teamName: String(
-//       player?.team?.teamName ||
-//         player?.team?.name ||
-//         player?.teamName ||
-//         player?.team_name ||
-//         "",
-//     ).trim(),
-//     role: String(player?.role || player?.playerRole || "").toLowerCase(),
-//   });
-
-//   const team1IdForPlayers = getTeamId(selectedMatch, 1);
-//   const team2IdForPlayers = getTeamId(selectedMatch, 2);
-//   const team1NameForPlayers = getTeamName(selectedMatch, 1);
-//   const team2NameForPlayers = getTeamName(selectedMatch, 2);
-//   const activeBattingSide =
-//     String(score?.teamName || "") === String(team2NameForPlayers) ? 2 : 1;
-//   const activeBowlingSide = 3 - activeBattingSide;
-//   const battingTeamIdForPlayers =
-//     activeBattingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
-//   const bowlingTeamIdForPlayers =
-//     activeBowlingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
-//   const battingTeamNameForPlayers =
-//     activeBattingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
-//   const bowlingTeamNameForPlayers =
-//     activeBowlingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
-//   const playersForTeam = (teamId, teamName) =>
-//     registeredPlayers
-//       .map(normalizePlayerOption)
-//       .filter(
-//         (player) =>
-//           player.name &&
-//           ((teamId != null &&
-//             player.teamId != null &&
-//             String(player.teamId) === String(teamId)) ||
-//             (teamName &&
-//               player.teamName &&
-//               player.teamName.toLowerCase() ===
-//                 String(teamName).toLowerCase())),
-//       )
-//       .filter(
-//         (player, index, list) =>
-//           list.findIndex(
-//             (candidate) =>
-//               candidate.name.toLowerCase() === player.name.toLowerCase(),
-//           ) === index,
-//       )
-//       .sort((a, b) => a.name.localeCompare(b.name));
-//   const battingTeamPlayers = playersForTeam(
-//     battingTeamIdForPlayers,
-//     battingTeamNameForPlayers,
-//   );
-//   const bowlingTeamPlayers = playersForTeam(
-//     bowlingTeamIdForPlayers,
-//     bowlingTeamNameForPlayers,
-//   );
-
-//   /* =======================================================
-//      RESET UI
-//   ======================================================= */
-
-//   const resetScoreboardUI = () => {
-//     setScore(emptyScore);
-
-//     setStrikerName("");
-//     setNonStrikerName("");
-//     setBowlerName("");
-//     setNextBowlerName("");
-
-//     setCurrentOverBalls([]);
-//     setHistory([]);
-
-//     setSelectedRuns(0);
-
-//     setInningsCompleted(false);
-//     setMatchCompleted(false);
-//     setBowlerChangeRequired(false);
-
-//     setMatchResult(null);
-//     setFirstInningsRuns(null);
-
-//     setLastAction("");
-
-//     setShowExceptionPanel(false);
-
-//     setExceptionType("NO_BALL");
-//     setExceptionRuns(0);
-//     setExceptionWicket(false);
-//     setExceptionWicketType("RUN_OUT");
-//     setExceptionDescription("");
-//   };
-
-//   /* =======================================================
-//      INITIALIZE MATCH
-//   ======================================================= */
-
-//   const initializeMatch = async (match) => {
-//     const id = getMatchId(match);
-
-//     if (!id) return;
-
-//     try {
-//       setLoading(true);
-//       setError("");
-
-//       setSelectedMatch(match);
-//       setMatchId(id);
-
-//       resetScoreboardUI();
-
-//       const status = getMatchStatus(match);
-//       const shouldLoadScoreData = [
-//         "LIVE",
-//         "COMPLETED",
-//         "INNINGS_COMPLETED",
-//       ].includes(status);
-
-//       /* CURRENT SCORE / INNINGS
-//        *
-//        * Scheduled matches normally do not have score data yet.
-//        * Do not call the backend endpoints in that state because
-//        * they correctly return 404 when no score/innings exists.
-//        */
-//       if (shouldLoadScoreData) {
-//         try {
-//           const scoreResponse = await scoreAPI.getCurrent(id);
-
-//           const scoreData = normalizeResponse(scoreResponse);
-
-//           if (scoreData && Object.keys(scoreData).length > 0) {
-//             const balls = getBallCount(scoreData?.overs);
-
-//             setScore({
-//               ...emptyScore,
-//               ...scoreData,
-//               balls,
-//               overs: scoreData?.overs || formatOvers(balls),
-//               striker: {
-//                 ...emptyBatsman,
-//                 ...(scoreData?.striker || {}),
-//               },
-//               nonStriker: {
-//                 ...emptyBatsman,
-//                 ...(scoreData?.nonStriker || {}),
-//               },
-//               bowler: {
-//                 ...emptyBowler,
-//                 ...(scoreData?.bowler || {}),
-//               },
-//             });
-
-//             setStrikerName(scoreData?.striker?.name || "");
-//             setNonStrikerName(scoreData?.nonStriker?.name || "");
-//             setBowlerName(scoreData?.bowler?.name || "");
-//           }
-//         } catch (err) {
-//           console.log("No current score yet.");
-//         }
-
-//         try {
-//           const inningsResponse = await inningsAPI.getCurrent(id);
-
-//           const inningsPayload = normalizeResponse(inningsResponse);
-//           const inningsData = Array.isArray(inningsPayload)
-//             ? inningsPayload[inningsPayload.length - 1]
-//             : inningsPayload?.data || inningsPayload;
-
-//           if (inningsData) {
-//             setCurrentInningsId(inningsData?.id || null);
-//             const inningsRuns = Number(
-//               inningsData?.runs ||
-//                 inningsData?.totalRuns ||
-//                 inningsData?.score ||
-//                 0,
-//             );
-
-//             const inningsWickets = Number(
-//               inningsData?.wickets || inningsData?.totalWickets || 0,
-//             );
-
-//             const inningsOvers =
-//               inningsData?.overs ||
-//               formatOvers(getBallCount(inningsData?.overs));
-
-//             const inningsBalls = getBallCount(inningsOvers);
-
-//             setScore((prev) => ({
-//               ...prev,
-//               runs: inningsRuns || prev.runs,
-//               wickets: inningsWickets || prev.wickets,
-//               balls: inningsBalls || prev.balls,
-//               overs: inningsOvers || prev.overs,
-//               teamName:
-//                 inningsData?.battingTeam?.name ||
-//                 inningsData?.teamName ||
-//                 prev.teamName,
-//               target:
-//                 inningsData?.target || inningsData?.targetRuns || prev.target,
-//             }));
-//           }
-//         } catch (err) {
-//           console.log("No innings data yet.");
-//         }
-//       }
-
-//       const completed = status === "COMPLETED";
-
-//       setMatchCompleted(completed);
-
-//       setInningsCompleted(status === "INNINGS_COMPLETED" || completed);
-
-//       if (completed) {
-//         setMatchResult({
-//           winner: getWinnerFromMatch(match),
-//           result: match?.result || "Match completed",
-//           firstInningsScore: match?.team1Score ?? match?.team1Runs ?? null,
-//           secondInningsScore: match?.team2Score ?? match?.team2Runs ?? null,
-//           winnerTeam: null,
-//           resultType: "COMPLETED",
-//         });
-
-//         if (match?.team1Score !== undefined && match?.team1Score !== null) {
-//           setFirstInningsRuns(Number(match.team1Score));
-//         }
-//       }
-//     } catch (err) {
-//       console.error("INITIALIZE MATCH ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message || err?.message || "Unable to open match.",
-//       );
-//     } finally {
-//       setLoading(false);
-//     }
-//   };
-
-//   /* =======================================================
-//      SELECT MATCH
-//   ======================================================= */
-
-//   const handleMatchSelect = async (event) => {
-//     const id = event.target.value;
-
-//     if (!id) {
-//       setSelectedMatch(null);
-//       setMatchId("");
-//       resetScoreboardUI();
-//       return;
-//     }
-
-//     const match = matches.find(
-//       (item) => String(getMatchId(item)) === String(id),
-//     );
-
-//     if (match) {
-//       await initializeMatch(match);
-//     }
-//   };
-
-//   /* =======================================================
-//      START MATCH
-//   ======================================================= */
-
-//   const handleStartMatch = async () => {
-//     if (!canUpdate) {
-//       setError("You do not have permission to start this match.");
-//       return;
-//     }
-
-//     if (!matchId) {
-//       setError("Please select a match first.");
-//       return;
-//     }
-
-//     try {
-//       setSaving(true);
-//       setError("");
-
-//       await matchAPI.start(matchId);
-
-//       setLastAction("Match started successfully.");
-
-//       await loadMatches();
-
-//       const refreshedMatch =
-//         matches.find((item) => String(getMatchId(item)) === String(matchId)) ||
-//         selectedMatch;
-
-//       if (refreshedMatch) {
-//         await initializeMatch({
-//           ...refreshedMatch,
-//           status: "LIVE",
-//         });
-//       }
-//     } catch (err) {
-//       console.error("START MATCH ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to start match.",
-//       );
-//     } finally {
-//       setSaving(false);
-//     }
-//   };
-
-//   /* =======================================================
-//      ANOTHER MATCH
-//   ======================================================= */
-
-//   const handleAnotherMatch = () => {
-//     setSuperOverActive(false);
-//     setSuperOverInningsNumber(0);
-//     setSuperOverFirstRuns(null);
-//     setSelectedMatch(null);
-//     setMatchId("");
-//     resetScoreboardUI();
-//     setShowCompletedMatchList(false);
-//   };
-
-//   /* =======================================================
-//      BALL ENTRY
-//   ======================================================= */
-
-//   const createBallEntry = ({
-//     label,
-//     teamRuns,
-//     batsmanRuns = 0,
-//     wicket = false,
-//     legalBall = true,
-//     wicketType = "",
-//     description = "",
-//   }) => {
-//     return {
-//       id: `${Date.now()}-${Math.random()}`,
-
-//       label,
-
-//       teamRuns: Number(teamRuns || 0),
-
-//       batsmanRuns: Number(batsmanRuns || 0),
-
-//       wicket: Boolean(wicket),
-
-//       legalBall: Boolean(legalBall),
-
-//       wicketType,
-
-//       description,
-
-//       overBallNumber: currentOverBalls.length + 1,
-
-//       striker: strikerName,
-
-//       nonStriker: nonStrikerName,
-
-//       bowler: bowlerName,
-
-//       timestamp: new Date().toLocaleTimeString(),
-//     };
-//   };
-
-//   /* =======================================================
-//      CORE DELIVERY FUNCTION
-//   ======================================================= */
-
-//   const recordDelivery = async ({
-//     runs = 0,
-//     batsmanRuns = null,
-//     wicket = false,
-//     label = "",
-//     legalBall = true,
-//     wicketType = "",
-//     description = "",
-//   }) => {
-//     if (!canUpdate) {
-//       setError("You do not have permission to update scores.");
-//       return false;
-//     }
-
-//     if (!matchId) {
-//       setError("Please select a match.");
-//       return false;
-//     }
-
-//     if (matchCompleted || inningsCompleted) {
-//       setError("This innings/match has already been completed.");
-//       return false;
-//     }
-
-//     if (bowlerChangeRequired) {
-//       setError("Please enter the new bowler before recording a ball.");
-//       return false;
-//     }
-
-//     if (!strikerName || !nonStrikerName || !bowlerName) {
-//       setError("Please enter striker, non-striker and bowler before scoring.");
-//       return false;
-//     }
-
-//     const numericRuns = Number(runs || 0);
-
-//     const numericBatsmanRuns =
-//       batsmanRuns === null ? numericRuns : Number(batsmanRuns || 0);
-
-//     if (numericRuns < 0 || numericBatsmanRuns < 0) {
-//       setError("Runs cannot be negative.");
-//       return false;
-//     }
-
-//     if (numericBatsmanRuns > numericRuns) {
-//       setError("Batsman runs cannot be greater than total team runs.");
-//       return false;
-//     }
-
-//     try {
-//       setSaving(true);
-//       setError("");
-
-//       /* ---------------------------------------------------
-//          SEND TO BACKEND
-//       --------------------------------------------------- */
-
-//       await scoreAPI.recordBall({
-//         matchId: Number(matchId),
-
-//         runs: numericRuns,
-
-//         wicket: Boolean(wicket),
-
-//         ballType: label,
-
-//         batsmanRuns: numericBatsmanRuns,
-
-//         wicketType: wicket ? wicketType : null,
-
-//         description: description || null,
-
-//         legalBall: Boolean(legalBall),
-//       });
-
-//       /* ---------------------------------------------------
-//          SCORE UPDATE
-//       --------------------------------------------------- */
-
-//       const previousScore = score;
-
-//       const newRuns = Number(previousScore.runs || 0) + numericRuns;
-
-//       const newWickets = Number(previousScore.wickets || 0) + (wicket ? 1 : 0);
-
-//       const newBalls = Number(previousScore.balls || 0) + (legalBall ? 1 : 0);
-
-//       const newOvers = formatOvers(newBalls);
-
-//       /* ---------------------------------------------------
-//          STRIKER UPDATE
-//       --------------------------------------------------- */
-
-//       const updatedStriker = {
-//         ...previousScore.striker,
-
-//         name: strikerName,
-
-//         runs: Number(previousScore.striker?.runs || 0) + numericBatsmanRuns,
-
-//         balls: Number(previousScore.striker?.balls || 0) + (legalBall ? 1 : 0),
-
-//         fours:
-//           Number(previousScore.striker?.fours || 0) +
-//           (numericBatsmanRuns === 4 ? 1 : 0),
-
-//         sixes:
-//           Number(previousScore.striker?.sixes || 0) +
-//           (numericBatsmanRuns === 6 ? 1 : 0),
-//       };
-
-//       /* ---------------------------------------------------
-//          BOWLER UPDATE
-//       --------------------------------------------------- */
-
-//       const updatedBowler = {
-//         ...previousScore.bowler,
-
-//         name: bowlerName,
-
-//         runs: Number(previousScore.bowler?.runs || 0) + numericRuns,
-
-//         wickets: Number(previousScore.bowler?.wickets || 0) + (wicket ? 1 : 0),
-
-//         balls: Number(previousScore.bowler?.balls || 0) + (legalBall ? 1 : 0),
-//       };
-
-//       /* ---------------------------------------------------
-//          UPDATE SCORE
-//       --------------------------------------------------- */
-
-//       setScore((prev) => ({
-//         ...prev,
-
-//         runs: newRuns,
-
-//         wickets: newWickets,
-
-//         balls: newBalls,
-
-//         overs: newOvers,
-
-//         striker: updatedStriker,
-
-//         bowler: updatedBowler,
-//       }));
-
-//       /* ---------------------------------------------------
-//          DISPLAY ENTRY
-//       --------------------------------------------------- */
-
-//       const entry = createBallEntry({
-//         label,
-//         teamRuns: numericRuns,
-//         batsmanRuns: numericBatsmanRuns,
-//         wicket,
-//         legalBall,
-//         wicketType,
-//         description,
-//       });
-
-//       setCurrentOverBalls((prev) => {
-//         const next = [...prev, entry];
-
-//         return next;
-//       });
-
-//       setHistory((prev) => [
-//         ...prev,
-
-//         {
-//           ...entry,
-
-//           previousScore: {
-//             ...previousScore,
-
-//             striker: {
-//               ...previousScore.striker,
-//             },
-
-//             nonStriker: {
-//               ...previousScore.nonStriker,
-//             },
-
-//             bowler: {
-//               ...previousScore.bowler,
-//             },
-//           },
-//         },
-//       ]);
-
-//       /* ---------------------------------------------------
-//          STRIKE ROTATION
-//       --------------------------------------------------- */
-
-//       let shouldSwapStrike = numericBatsmanRuns % 2 === 1;
-
-//       /* ---------------------------------------------------
-//          WICKET
-//       --------------------------------------------------- */
-
-//       if (wicket) {
-//         setStrikerName("");
-//         setScore((prev) => ({
-//           ...prev,
-//           striker: {
-//             ...emptyBatsman,
-//           },
-//         }));
-//       }
-
-//       /* ---------------------------------------------------
-//          END OF OVER
-//       --------------------------------------------------- */
-
-//       if (legalBall && newBalls % 6 === 0) {
-//         shouldSwapStrike = !shouldSwapStrike;
-
-//         setCurrentOverBalls([]);
-
-//         setBowlerChangeRequired(true);
-
-//         setNextBowlerName("");
-
-//         setLastAction(
-//           `${label || "Ball"} recorded. Over completed. Enter new bowler.`,
-//         );
-//       } else {
-//         setLastAction(`${label || "Ball"} recorded successfully.`);
-//       }
-
-//       /* ---------------------------------------------------
-//          STRIKE SWAP
-//       --------------------------------------------------- */
-
-//       if (!wicket && shouldSwapStrike) {
-//         const rotatedStriker = nonStrikerName;
-//         const rotatedNonStriker = strikerName;
-
-//         setStrikerName(rotatedStriker);
-//         setNonStrikerName(rotatedNonStriker);
-
-//         setScore((prev) => ({
-//           ...prev,
-//           striker: {
-//             ...prev.nonStriker,
-//             name: rotatedStriker,
-//           },
-//           nonStriker: {
-//             ...prev.striker,
-//             name: rotatedNonStriker,
-//           },
-//         }));
-//       }
-
-//       /* ---------------------------------------------------
-//          TARGET CHECK
-//       --------------------------------------------------- */
-
-//       const target = Number(previousScore.target || 0);
-
-//       if (target > 0 && newRuns >= target) {
-//         const result = getFinalMatchResult(newRuns, newWickets);
-
-//         setMatchResult(result);
-//         setMatchCompleted(true);
-//         setInningsCompleted(true);
-//         setLastAction(result.result);
-
-//         try {
-//           await matchAPI.update(
-//             matchId,
-//             buildMatchUpdatePayload(selectedMatch, {
-//               status: "COMPLETED",
-//               team1Score: result.firstInningsScore,
-//               team2Score: result.secondInningsScore,
-//               result: result.result,
-//             }),
-//           );
-
-//           setSelectedMatch((previous) => ({
-//             ...previous,
-//             status: "COMPLETED",
-//             team1Score: result.firstInningsScore,
-//             team2Score: result.secondInningsScore,
-//             result: result.result,
-//             winner: result.winner,
-//           }));
-
-//           await loadMatches();
-//         } catch (completeError) {
-//           console.error("AUTO COMPLETE ERROR:", completeError);
-//         }
-//       }
-
-//       /* ---------------------------------------------------
-//          ALL OUT
-//       --------------------------------------------------- */
-
-//       if (newWickets >= 10) {
-//         setInningsCompleted(true);
-
-//         if (target > 0 && !matchCompleted) {
-//           const result = getFinalMatchResult(newRuns, newWickets);
-
-//           setMatchResult(result);
-//           setMatchCompleted(true);
-//           setLastAction(result.result);
-
-//           try {
-//             await matchAPI.update(matchId, {
-//               ...selectedMatch,
-//               status: "COMPLETED",
-//               team1Score: result.firstInningsScore,
-//               team2Score: result.secondInningsScore,
-//               result: result.result,
-//               winner: result.winner,
-//             });
-
-//             setSelectedMatch((previous) => ({
-//               ...previous,
-//               status: "COMPLETED",
-//               team1Score: result.firstInningsScore,
-//               team2Score: result.secondInningsScore,
-//               result: result.result,
-//               winner: result.winner,
-//             }));
-
-//             await loadMatches();
-//           } catch (completeError) {
-//             console.error("AUTO COMPLETE ALL OUT ERROR:", completeError);
-//           }
-//         } else if (!matchCompleted) {
-//           setLastAction("All out. Innings completed.");
-//         }
-//       }
-
-//       return true;
-//     } catch (err) {
-//       console.error("RECORD BALL ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to record delivery.",
-//       );
-
-//       return false;
-//     } finally {
-//       setSaving(false);
-//     }
-//   };
-
-//   /* =======================================================
-//      NORMAL RUN
-//   ======================================================= */
-
-//   const handleRuns = async (runs) => {
-//     setSelectedRuns(runs);
-
-//     await recordDelivery({
-//       runs,
-//       batsmanRuns: runs,
-//       wicket: false,
-//       label: String(runs),
-//       legalBall: true,
-//     });
-//   };
-
-//   /* =======================================================
-//      DOT BALL
-//   ======================================================= */
-
-//   const handleDotBall = async () => {
-//     setSelectedRuns(0);
-
-//     await recordDelivery({
-//       runs: 0,
-//       batsmanRuns: 0,
-//       wicket: false,
-//       label: "0",
-//       legalBall: true,
-//     });
-//   };
-
-//   /* =======================================================
-//      SIMPLE WIDE
-//   ======================================================= */
-
-//   const handleWide = async () => {
-//     await recordDelivery({
-//       runs: 1,
-//       batsmanRuns: 0,
-//       wicket: false,
-//       label: "WD",
-//       legalBall: false,
-//     });
-//   };
-
-//   /* =======================================================
-//      SIMPLE NO BALL
-//   ======================================================= */
-
-//   const handleNoBall = async () => {
-//     await recordDelivery({
-//       runs: 1,
-//       batsmanRuns: 0,
-//       wicket: false,
-//       label: "NB",
-//       legalBall: false,
-//     });
-//   };
-
-//   /* =======================================================
-//      SIMPLE WICKET
-//   ======================================================= */
-
-//   const handleWicket = async () => {
-//     await recordDelivery({
-//       runs: 0,
-//       batsmanRuns: 0,
-//       wicket: true,
-//       label: "W",
-//       legalBall: true,
-//       wicketType: "WICKET",
-//     });
-//   };
-
-//   /* =======================================================
-//      MANUAL EXCEPTION
-//   ======================================================= */
-
-//   const recordManualException = async () => {
-//     let totalRuns = 0;
-//     let batsmanRuns = 0;
-//     let legalBall = true;
-//     let label = "";
-
-//     /* ---------------------------------------------------
-//        NO BALL
-//     --------------------------------------------------- */
-
-//     if (exceptionType === "NO_BALL") {
-//       const batRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = 1 + batRuns;
-
-//       batsmanRuns = batRuns;
-
-//       legalBall = false;
-
-//       if (exceptionWicket) {
-//         label = "NB + W";
-//       } else if (batRuns > 0) {
-//         label = `NB + ${batRuns}`;
-//       } else {
-//         label = "NB";
-//       }
-//     }
-
-//     /* ---------------------------------------------------
-//        WIDE
-//     --------------------------------------------------- */
-
-//     if (exceptionType === "WIDE") {
-//       const wideRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = 1 + wideRuns;
-
-//       batsmanRuns = 0;
-
-//       legalBall = false;
-
-//       if (exceptionWicket) {
-//         label = "WD + W";
-//       } else if (wideRuns > 0) {
-//         label = `WD + ${wideRuns}`;
-//       } else {
-//         label = "WD";
-//       }
-//     }
-
-//     /* ---------------------------------------------------
-//        LEGAL WICKET
-//     --------------------------------------------------- */
-
-//     if (exceptionType === "LEGAL_WICKET") {
-//       const batRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = batRuns;
-
-//       batsmanRuns = batRuns;
-
-//       legalBall = true;
-
-//       if (batRuns > 0) {
-//         label = `${batRuns} + W`;
-//       } else {
-//         label = "W";
-//       }
-//     }
-
-//     /* ---------------------------------------------------
-//        RUN OUT
-//     --------------------------------------------------- */
-
-//     if (exceptionType === "RUN_OUT") {
-//       const batRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = batRuns;
-
-//       batsmanRuns = batRuns;
-
-//       legalBall = true;
-
-//       if (batRuns > 0) {
-//         label = `${batRuns} + W (RUN OUT)`;
-//       } else {
-//         label = "W (RUN OUT)";
-//       }
-//     }
-
-//     const success = await recordDelivery({
-//       runs: totalRuns,
-
-//       batsmanRuns,
-
-//       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-
-//       label,
-
-//       legalBall,
-
-//       wicketType:
-//         exceptionWicket || exceptionType === "RUN_OUT"
-//           ? exceptionWicketType || "RUN_OUT"
-//           : "",
-
-//       description: exceptionDescription,
-//     });
-
-//     if (success) {
-//       setExceptionRuns(0);
-
-//       setExceptionWicket(false);
-
-//       setExceptionWicketType("RUN_OUT");
-
-//       setExceptionDescription("");
-
-//       setExceptionType("NO_BALL");
-//     }
-//   };
-
-//   /* =======================================================
-//      QUICK EXCEPTION BUTTONS
-//   ======================================================= */
-
-//   const applyQuickException = async (type) => {
-//     if (type === "NB_W") {
-//       setExceptionType("NO_BALL");
-//       setExceptionRuns(0);
-//       setExceptionWicket(true);
-//       setExceptionWicketType("RUN_OUT");
-
-//       await recordDelivery({
-//         runs: 1,
-//         batsmanRuns: 0,
-//         wicket: true,
-//         label: "NB + W",
-//         legalBall: false,
-//         wicketType: "RUN_OUT",
-//       });
-
-//       return;
-//     }
-
-//     if (type === "NB_4") {
-//       setExceptionType("NO_BALL");
-//       setExceptionRuns(4);
-//       setExceptionWicket(false);
-
-//       await recordDelivery({
-//         runs: 5,
-//         batsmanRuns: 4,
-//         wicket: false,
-//         label: "NB + 4",
-//         legalBall: false,
-//       });
-
-//       return;
-//     }
-
-//     if (type === "NB_6") {
-//       setExceptionType("NO_BALL");
-//       setExceptionRuns(6);
-//       setExceptionWicket(false);
-
-//       await recordDelivery({
-//         runs: 7,
-//         batsmanRuns: 6,
-//         wicket: false,
-//         label: "NB + 6",
-//         legalBall: false,
-//       });
-
-//       return;
-//     }
-
-//     if (type === "WD_W") {
-//       setExceptionType("WIDE");
-//       setExceptionRuns(0);
-//       setExceptionWicket(true);
-//       setExceptionWicketType("RUN_OUT");
-
-//       await recordDelivery({
-//         runs: 1,
-//         batsmanRuns: 0,
-//         wicket: true,
-//         label: "WD + W",
-//         legalBall: false,
-//         wicketType: "RUN_OUT",
-//       });
-
-//       return;
-//     }
-
-//     if (type === "WD_4") {
-//       setExceptionType("WIDE");
-//       setExceptionRuns(4);
-//       setExceptionWicket(false);
-
-//       await recordDelivery({
-//         runs: 5,
-//         batsmanRuns: 0,
-//         wicket: false,
-//         label: "WD + 4",
-//         legalBall: false,
-//       });
-
-//       return;
-//     }
-
-//     if (type === "WD_6") {
-//       setExceptionType("WIDE");
-//       setExceptionRuns(6);
-//       setExceptionWicket(false);
-
-//       await recordDelivery({
-//         runs: 7,
-//         batsmanRuns: 0,
-//         wicket: false,
-//         label: "WD + 6",
-//         legalBall: false,
-//       });
-
-//       return;
-//     }
-
-//     if (type === "1_W") {
-//       await recordDelivery({
-//         runs: 1,
-//         batsmanRuns: 1,
-//         wicket: true,
-//         label: "1 + W",
-//         legalBall: true,
-//         wicketType: "RUN_OUT",
-//       });
-
-//       return;
-//     }
-
-//     if (type === "2_W") {
-//       await recordDelivery({
-//         runs: 2,
-//         batsmanRuns: 2,
-//         wicket: true,
-//         label: "2 + W",
-//         legalBall: true,
-//         wicketType: "RUN_OUT",
-//       });
-
-//       return;
-//     }
-
-//     if (type === "3_W") {
-//       await recordDelivery({
-//         runs: 3,
-//         batsmanRuns: 3,
-//         wicket: true,
-//         label: "3 + W",
-//         legalBall: true,
-//         wicketType: "RUN_OUT",
-//       });
-
-//       return;
-//     }
-
-//     if (type === "W") {
-//       await recordDelivery({
-//         runs: 0,
-//         batsmanRuns: 0,
-//         wicket: true,
-//         label: "W",
-//         legalBall: true,
-//         wicketType: "RUN_OUT",
-//       });
-//     }
-//   };
-
-//   /* =======================================================
-//      CHANGE BOWLER
-//   ======================================================= */
-
-//   const changeBowler = () => {
-//     if (!nextBowlerName.trim()) {
-//       setError("Enter the new bowler name.");
-//       return;
-//     }
-
-//     setBowlerName(nextBowlerName.trim());
-
-//     setScore((prev) => ({
-//       ...prev,
-
-//       bowler: {
-//         ...emptyBowler,
-//         name: nextBowlerName.trim(),
-//       },
-//     }));
-
-//     setNextBowlerName("");
-
-//     setBowlerChangeRequired(false);
-
-//     setLastAction(`New bowler set: ${nextBowlerName.trim()}`);
-
-//     setError("");
-//   };
-
-//   /* =======================================================
-//      UNDO
-//   ======================================================= */
-
-//   const undoLastBall = async () => {
-//     if (!canUpdate) {
-//       setError("You do not have permission to undo.");
-//       return;
-//     }
-
-//     if (history.length === 0) {
-//       setError("Nothing to undo.");
-//       return;
-//     }
-
-//     /*
-//       IMPORTANT:
-//       This restores frontend state.
-
-//       If your backend has an undo/delete-ball endpoint,
-//       connect it here as well.
-//     */
-
-//     const last = history[history.length - 1];
-
-//     if (!last?.previousScore) {
-//       setError("Unable to restore previous score.");
-//       return;
-//     }
-
-//     setScore(last.previousScore);
-
-//     setStrikerName(last.previousScore?.striker?.name || "");
-//     setNonStrikerName(last.previousScore?.nonStriker?.name || "");
-//     setBowlerName(last.previousScore?.bowler?.name || "");
-
-//     setHistory((prev) => prev.slice(0, -1));
-
-//     setCurrentOverBalls((prev) => {
-//       if (prev.length > 0) {
-//         return prev.slice(0, -1);
-//       }
-
-//       return [];
-//     });
-
-//     setBowlerChangeRequired(false);
-
-//     setLastAction(`Undo: ${last.label || "last delivery"}`);
-//   };
-
-//   /* =======================================================
-//      END FIRST INNINGS
-//   ======================================================= */
-
-//   // const endFirstInnings = async () => {
-//   //   if (!canUpdate) {
-//   //     setError("You do not have permission.");
-//   //     return;
-//   //   }
-
-//   //   if (!matchId) {
-//   //     setError("Please select a match.");
-//   //     return;
-//   //   }
-
-//   //   try {
-//   //     setSaving(true);
-//   //     setError("");
-
-//   //     let inningsId = currentInningsId;
-
-//   //     if (!inningsId) {
-//   //       const response = await inningsAPI.getCurrent(matchId);
-//   //       const payload = normalizeResponse(response);
-//   //       const latest = Array.isArray(payload)
-//   //         ? payload[payload.length - 1]
-//   //         : payload?.data || payload;
-//   //       inningsId = latest?.id;
-//   //     }
-
-//   //     if (!inningsId) {
-//   //       throw new Error("Current innings was not found.");
-//   //     }
-
-//   //     await inningsAPI.complete(inningsId);
-//   //     setCurrentInningsId(inningsId);
-//   //     setInningsCompleted(true);
-//   //     setLastAction("First innings completed. Start the second innings.");
-//   //   } catch (err) {
-//   //     setError(
-//   //       err?.response?.data?.message ||
-//   //         err?.message ||
-//   //         "Unable to complete first innings.",
-//   //     );
-//   //   } finally {
-//   //     setSaving(false);
-//   //   }
-//   // };
-//   const endFirstInnings = async () => {
-//     if (!canUpdate) {
-//       setError("You do not have permission.");
-//       return;
-//     }
-
-//     if (!matchId) {
-//       setError("Please select a match.");
-//       return;
-//     }
-
-//     try {
-//       setSaving(true);
-//       setError("");
-
-//       console.log("ENDING INNINGS");
-//       console.log("Match ID:", matchId);
-//       console.log("Current innings ID:", currentInningsId);
-
-//       let inningsId = currentInningsId;
-
-//       // --------------------------------------------------
-//       // IF WE DON'T HAVE ID, LOAD CURRENT INNINGS
-//       // --------------------------------------------------
-
-//       if (!inningsId) {
-//         const response = await inningsAPI.getCurrent(Number(matchId));
-
-//         const data = response?.data ?? response;
-
-//         console.log("CURRENT INNINGS RESPONSE:", data);
-
-//         if (Array.isArray(data)) {
-//           const liveInnings = data.find(
-//             (item) => String(item?.status).toUpperCase() === "LIVE",
-//           );
-
-//           inningsId = liveInnings?.id || data[data.length - 1]?.id;
-//         } else {
-//           inningsId = data?.id || data?.data?.id;
-//         }
-//       }
-
-//       // --------------------------------------------------
-//       // STILL NO ID
-//       // --------------------------------------------------
-
-//       if (!inningsId) {
-//         throw new Error(
-//           "No innings exists for this match. Start the match first.",
-//         );
-//       }
-
-//       console.log("COMPLETING INNINGS ID:", inningsId);
-
-//       // --------------------------------------------------
-//       // COMPLETE BACKEND INNINGS
-//       // --------------------------------------------------
-
-//       const response = await inningsAPI.complete(Number(inningsId));
-
-//       console.log("INNINGS COMPLETED:", response);
-
-//       // --------------------------------------------------
-//       // UPDATE FRONTEND
-//       // --------------------------------------------------
-
-//       setCurrentInningsId(Number(inningsId));
-
-//       setInningsCompleted(true);
-
-//       setLastAction("First innings completed. Start the second innings.");
-
-//       setError("");
-//     } catch (err) {
-//       console.error("END INNINGS ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.response?.data ||
-//           err?.message ||
-//           "Unable to complete first innings.",
-//       );
-//     } finally {
-//       setSaving(false);
-//     }
-//   };
-//   /* =======================================================
-//      FINAL MATCH RESULT
-//   ======================================================= */
-
-//   const getFinalMatchResult = (
-//     finalRuns = score.runs,
-//     finalWickets = score.wickets,
-//   ) => {
-//     const team1 = getTeamName(selectedMatch, 1);
-//     const team2 = getTeamName(selectedMatch, 2);
-//     const runs = Number(finalRuns || 0);
-//     const wickets = Number(finalWickets || 0);
-//     const target = Number(score.target || 0);
-//     let firstScore =
-//       firstInningsRuns !== null ? Number(firstInningsRuns) : null;
-
-//     if (
-//       firstScore === null &&
-//       selectedMatch?.team1Score !== null &&
-//       selectedMatch?.team1Score !== undefined
-//     ) {
-//       firstScore = Number(selectedMatch.team1Score);
-//     }
-//     if (firstScore === null && target > 0) firstScore = target - 1;
-
-//     // Check a tie before the run/wicket win branches.
-//     if (firstScore !== null && runs === firstScore) {
-//       return {
-//         winner: null,
-//         winnerTeam: null,
-//         result: "Match Tied",
-//         firstInningsScore: firstScore,
-//         secondInningsScore: runs,
-//         resultType: "TIED",
-//       };
-//     }
-
-//     if (target > 0 && runs >= target) {
-//       return {
-//         winner: team2,
-//         winnerTeam: 2,
-//         result: `${team2} won by ${Math.max(0, 10 - wickets)} wickets`,
-//         firstInningsScore: firstScore,
-//         secondInningsScore: runs,
-//         resultType: "WON_BY_WICKETS",
-//       };
-//     }
-
-//     if (firstScore !== null && target > 0 && runs < target) {
-//       return {
-//         winner: team1,
-//         winnerTeam: 1,
-//         result: `${team1} won by ${Math.max(0, firstScore - runs)} runs`,
-//         firstInningsScore: firstScore,
-//         secondInningsScore: runs,
-//         resultType: "WON_BY_RUNS",
-//       };
-//     }
-
-//     return {
-//       winner: null,
-//       winnerTeam: null,
-//       result: "Match completed",
-//       firstInningsScore: firstScore,
-//       secondInningsScore: runs,
-//       resultType: "COMPLETED",
-//     };
-//   };
-
-//   const startSuperOver = async () => {
-//     if (!canUpdate || !matchId || !selectedMatch) {
-//       setError("You do not have permission or no match is selected.");
-//       return;
-//     }
-
-//     const team1Id = getTeamId(selectedMatch, 1);
-//     const team2Id = getTeamId(selectedMatch, 2);
-//     if (!team1Id || !team2Id) {
-//       setError("The selected match does not have both teams.");
-//       return;
-//     }
-
-//     try {
-//       setSaving(true);
-//       setError("");
-//       const newInningsNumber = superOverActive ? superOverInningsNumber + 1 : 3;
-//       const pairIndex = Math.floor((newInningsNumber - 3) / 2);
-//       const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-//       const battingSide =
-//         newInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-//       const battingTeam = battingSide === 1 ? team1Id : team2Id;
-//       const bowlingTeam = battingSide === 1 ? team2Id : team1Id;
-//       const response = await inningsAPI.create({
-//         matchId: Number(matchId),
-//         inningsNumber: newInningsNumber,
-//         battingTeamId: Number(battingTeam),
-//         bowlingTeamId: Number(bowlingTeam),
-//         target: 0,
-//       });
-//       const inningsData = normalizeResponse(response);
-//       await scoreAPI.resetForNewInnings(Number(matchId));
-//       await matchAPI.update(
-//         matchId,
-//         buildMatchUpdatePayload(selectedMatch, {
-//           status: "LIVE",
-//           result: null,
-//         }),
-//       );
-
-//       setCurrentInningsId(inningsData?.id || null);
-//       setSuperOverActive(true);
-//       setSuperOverInningsNumber(newInningsNumber);
-//       setSuperOverFirstRuns(null);
-//       setScore({
-//         ...emptyScore,
-//         teamName: getTeamName(selectedMatch, battingSide),
-//       });
-//       setStrikerName("");
-//       setNonStrikerName("");
-//       setBowlerName("");
-//       setNextBowlerName("");
-//       setCurrentOverBalls([]);
-//       setHistory([]);
-//       setSelectedRuns(0);
-//       setInningsCompleted(false);
-//       setMatchCompleted(false);
-//       setMatchResult(null);
-//       setBowlerChangeRequired(false);
-//       setSelectedMatch((previous) => ({
-//         ...previous,
-//         status: "LIVE",
-//         result: null,
-//       }));
-//       setLastAction(
-//         `Super Over ${pairIndex + 1} started. ${getTeamName(selectedMatch, battingSide)} batting first.`,
-//       );
-//     } catch (err) {
-//       console.error("START SUPER OVER ERROR:", err);
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to start Super Over. Check that the backend supports innings 3 and 4.",
-//       );
-//     } finally {
-//       setSaving(false);
-//     }
-//   };
-
-//   const startSecondInnings = async () => {
-//     if (!canUpdate) {
-//       setError("You do not have permission.");
-//       return;
-//     }
-
-//     const nextInningsNumber = superOverActive ? superOverInningsNumber + 1 : 2;
-//     let battingSide = 2;
-//     if (superOverActive) {
-//       const pairIndex = Math.floor((nextInningsNumber - 3) / 2);
-//       const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-//       battingSide =
-//         nextInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-//     }
-//     const bowlingSide = 3 - battingSide;
-//     const battingTeamId = getTeamId(selectedMatch, battingSide);
-//     const bowlingTeamId = getTeamId(selectedMatch, bowlingSide);
-
-//     if (!matchId || !battingTeamId || !bowlingTeamId) {
-//       setError("The selected match does not have both teams.");
-//       return;
-//     }
-
-//     try {
-//       setSaving(true);
-//       setError("");
-
-//       const firstRuns = Number(score.runs || 0);
-//       if (superOverActive) setSuperOverFirstRuns(firstRuns);
-//       else setFirstInningsRuns(firstRuns);
-
-//       /*
-//        * Avoid creating innings 2 twice.
-//        * If innings 2 already exists, reuse it.
-//        */
-//       let existingSecondInnings = null;
-
-//       try {
-//         const allInningsResponse = await inningsAPI.getByMatch(Number(matchId));
-//         const allInnings = normalizeResponse(allInningsResponse);
-//         const inningsList = Array.isArray(allInnings)
-//           ? allInnings
-//           : allInnings?.data ||
-//             allInnings?.content ||
-//             allInnings?.innings ||
-//             [];
-
-//         existingSecondInnings =
-//           inningsList.find(
-//             (item) => Number(item?.inningsNumber) === nextInningsNumber,
-//           ) || null;
-//       } catch (checkError) {
-//         console.log("No existing second innings found.");
-//       }
-
-//       let inningsData = existingSecondInnings;
-
-//       if (!inningsData) {
-//         const inningsResponse = await inningsAPI.create({
-//           matchId: Number(matchId),
-//           inningsNumber: nextInningsNumber,
-//           battingTeamId: Number(battingTeamId),
-//           bowlingTeamId: Number(bowlingTeamId),
-//           target: firstRuns + 1,
-//         });
-
-//         inningsData = normalizeResponse(inningsResponse);
-//       }
-
-//       await scoreAPI.resetForNewInnings(Number(matchId));
-
-//       setCurrentInningsId(inningsData?.id || null);
-
-//       /*
-//        * Reset only the second innings UI.
-//        * Do not clear firstInningsRuns.
-//        */
-//       setScore({
-//         ...emptyScore,
-//         target: Number(
-//           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
-//         ),
-//         teamName: getTeamName(selectedMatch, battingSide),
-//       });
-
-//       setStrikerName("");
-//       setNonStrikerName("");
-//       setBowlerName("");
-//       setNextBowlerName("");
-
-//       setCurrentOverBalls([]);
-//       setHistory([]);
-//       setSelectedRuns(0);
-
-//       setInningsCompleted(false);
-//       setMatchCompleted(false);
-//       setMatchResult(null);
-//       if (superOverActive) setSuperOverInningsNumber(nextInningsNumber);
-//       setBowlerChangeRequired(false);
-
-//       setLastAction(
-//         `${superOverActive ? "Super Over: " : ""}${getTeamName(selectedMatch, battingSide)} batting. Target: ${Number(
-//           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
-//         )}.`,
-//       );
-//     } catch (err) {
-//       console.error("START SECOND INNINGS ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to start second innings.",
-//       );
-//     } finally {
-//       setSaving(false);
-//     }
-//   };
-
-//   /* =======================================================
-//      COMPLETE MATCH
-//   ======================================================= */
-
-//   const completeMatch = async () => {
-//     if (!canUpdate) {
-//       setError("You do not have permission.");
-//       return;
-//     }
-
-//     if (!matchId || !selectedMatch) {
-//       setError("Please select a match.");
-//       return;
-//     }
-
-//     try {
-//       setSaving(true);
-//       setError("");
-
-//       let result;
-//       if (superOverActive) {
-//         const firstSuperRuns = Number(superOverFirstRuns ?? 0);
-//         const secondSuperRuns = Number(score.runs || 0);
-//         if (firstSuperRuns === secondSuperRuns) {
-//           result = {
-//             winner: null,
-//             winnerTeam: null,
-//             result: "Super Over Tied — another Super Over is required",
-//             firstInningsScore: Number(
-//               selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-//             ),
-//             secondInningsScore: Number(
-//               selectedMatch?.team2Score ?? score.runs ?? 0,
-//             ),
-//             resultType: "SUPER_OVER_TIED",
-//           };
-//         } else {
-//           // The team batting first alternates for each new Super Over pair.
-//           const superOverPairIndex = Math.floor(
-//             (superOverInningsNumber - 3) / 2,
-//           );
-//           const firstBattingTeam = superOverPairIndex % 2 === 0 ? 1 : 2;
-//           const secondBattingTeam = 3 - firstBattingTeam;
-//           const winnerTeam =
-//             firstSuperRuns > secondSuperRuns
-//               ? firstBattingTeam
-//               : secondBattingTeam;
-//           const winner = getTeamName(selectedMatch, winnerTeam);
-//           result = {
-//             winner,
-//             winnerTeam,
-//             result: `${winner} won the Super Over`,
-//             firstInningsScore: Number(
-//               selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-//             ),
-//             secondInningsScore: Number(selectedMatch?.team2Score ?? 0),
-//             resultType: "SUPER_OVER_WIN",
-//           };
-//         }
-//       } else {
-//         result = getFinalMatchResult(
-//           Number(score.runs || 0),
-//           Number(score.wickets || 0),
-//         );
-//       }
-
-//       await matchAPI.update(
-//         matchId,
-//         buildMatchUpdatePayload(selectedMatch, {
-//           status: "COMPLETED",
-//           team1Score: superOverActive
-//             ? selectedMatch?.team1Score
-//             : result.firstInningsScore,
-//           team2Score: superOverActive
-//             ? selectedMatch?.team2Score
-//             : result.secondInningsScore,
-//           result: result.result,
-//         }),
-//       );
-
-//       setMatchResult(result);
-//       setMatchCompleted(true);
-//       setInningsCompleted(true);
-
-//       setSelectedMatch((previous) => ({
-//         ...previous,
-//         status: "COMPLETED",
-//         team1Score: superOverActive
-//           ? previous.team1Score
-//           : result.firstInningsScore,
-//         team2Score: superOverActive
-//           ? previous.team2Score
-//           : result.secondInningsScore,
-//         result: result.result,
-//         winner: result.winner,
-//       }));
-
-//       setLastAction(result.result);
-
-//       await loadMatches();
-//     } catch (err) {
-//       console.error("COMPLETE MATCH ERROR:", err);
-
-//       setError(
-//         err?.response?.data?.message ||
-//           err?.message ||
-//           "Unable to complete match.",
-//       );
-//     } finally {
-//       setSaving(false);
-//     }
-//   };
-
-//   /* =======================================================
-//      EXCEPTION PREVIEW
-//   ======================================================= */
-
-//   const getExceptionPreview = () => {
-//     let totalRuns = 0;
-//     let batsmanRuns = 0;
-//     let label = "";
-//     let legal = true;
-
-//     if (exceptionType === "NO_BALL") {
-//       batsmanRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = 1 + batsmanRuns;
-
-//       legal = false;
-
-//       if (exceptionWicket) {
-//         label = "NB + W";
-//       } else if (batsmanRuns > 0) {
-//         label = `NB + ${batsmanRuns}`;
-//       } else {
-//         label = "NB";
-//       }
-//     }
-
-//     if (exceptionType === "WIDE") {
-//       const additionalWideRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = 1 + additionalWideRuns;
-
-//       batsmanRuns = 0;
-
-//       legal = false;
-
-//       if (exceptionWicket) {
-//         label = "WD + W";
-//       } else if (additionalWideRuns > 0) {
-//         label = `WD + ${additionalWideRuns}`;
-//       } else {
-//         label = "WD";
-//       }
-//     }
-
-//     if (exceptionType === "LEGAL_WICKET") {
-//       batsmanRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = batsmanRuns;
-
-//       legal = true;
-
-//       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
-//     }
-
-//     if (exceptionType === "RUN_OUT") {
-//       batsmanRuns = Number(exceptionRuns || 0);
-
-//       totalRuns = batsmanRuns;
-
-//       legal = true;
-
-//       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
-//     }
-
-//     return {
-//       totalRuns,
-//       batsmanRuns,
-//       label,
-//       legal,
-//       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-//     };
-//   };
-
-//   const exceptionPreview = getExceptionPreview();
-
-//   /* =======================================================
-//      RENDER
-//   ======================================================= */
-
-//   return (
-//     <div className="scoreboard-page">
-//       {/* ===================================================
-//           TOP HEADER
-//       =================================================== */}
-
-//       <header className="scoreboard-header">
-//         <div className="header-left">
-//           <button
-//             className="back-button"
-//             onClick={() => navigate("/dashboard")}
-//           >
-//             <ArrowLeft size={18} />
-//             Dashboard
-//           </button>
-
-//           <div className="page-brand">
-//             <div className="brand-icon">
-//               <Trophy size={21} />
-//             </div>
-
-//             <div>
-//               <h1>Live Scoreboard</h1>
-//               <p>Cricket Command Center</p>
-//             </div>
-//           </div>
-//         </div>
-
-//         <div className="header-right">
-//           <div className="role-badge">
-//             <ShieldAlert size={15} />
-//             {getStoredRole() || "VIEWER"}
-//           </div>
-//         </div>
-//       </header>
-
-//       {/* ===================================================
-//           MAIN
-//       =================================================== */}
-
-//       <main className="scoreboard-content">
-//         {/* ERROR */}
-
-//         {error && (
-//           <div className="error-banner">
-//             <ShieldAlert size={19} />
-
-//             <span>{error}</span>
-
-//             <button onClick={() => setError("")}>
-//               <X size={17} />
-//             </button>
-//           </div>
-//         )}
-
-//         {/* =================================================
-//             MATCH SELECTOR
-//         ================================================= */}
-
-//         <section className="match-selector-card">
-//           <div className="section-heading">
-//             <div>
-//               <span className="eyebrow">MATCH CENTER</span>
-
-//               <h2>Select Match</h2>
-
-//               <p>Choose a scheduled or live match to manage its scoreboard.</p>
-//             </div>
-
-//             <div className="live-indicator">
-//               <span />
-//               LIVE SCORING
-//             </div>
-//           </div>
-
-//           <div className="match-select-wrapper">
-//             <select
-//               value={selectedTournamentId}
-//               onChange={(event) => setSelectedTournamentId(event.target.value)}
-//             >
-//               <option value="">Select a tournament...</option>
-
-//               {tournaments.map((tournament) => (
-//                 <option key={tournament.id} value={tournament.id}>
-//                   {getTournamentName(tournament)}
-//                 </option>
-//               ))}
-//             </select>
-
-//             <ChevronDown size={18} />
-//           </div>
-
-//           <div className="match-select-wrapper">
-//             <select
-//               value={matchId}
-//               onChange={handleMatchSelect}
-//               disabled={!selectedTournamentId || loading}
-//             >
-//               <option value="">
-//                 {!selectedTournamentId
-//                   ? "Select tournament first"
-//                   : loading
-//                     ? "Loading matches..."
-//                     : "Select a match..."}
-//               </option>
-
-//               {selectedTournamentId &&
-//                 matches.map((match) => (
-//                   <option key={getMatchId(match)} value={getMatchId(match)}>
-//                     {getMatchName(match)}{" "}
-//                     {getMatchStatus(match) ? `— ${getMatchStatus(match)}` : ""}
-//                   </option>
-//                 ))}
-//             </select>
-
-//             <ChevronDown size={18} />
-//           </div>
-
-//           {!selectedTournamentId && (
-//             <div className="selection-required-message">
-//               <Trophy size={18} />
-
-//               <div>
-//                 <strong>Select a tournament first</strong>
-//                 <span>Choose a tournament to load its matches.</span>
-//               </div>
-//             </div>
-//           )}
-
-//           {selectedTournamentId && matches.length === 0 && !loading && (
-//             <p>No matches have been created for this tournament.</p>
-//           )}
-//         </section>
-
-//         {/* =================================================
-//             NO MATCH
-//         ================================================= */}
-
-//         {!selectedMatch && (
-//           <section className="empty-scoreboard-card">
-//             <div className="empty-icon">
-//               <CircleDot size={40} />
-//             </div>
-
-//             <h2>No Match Selected</h2>
-
-//             <p>Select a match above to open the live scoring center.</p>
-//           </section>
-//         )}
-
-//         {/* =================================================
-//             START MATCH
-//         ================================================= */}
-
-//         {selectedMatch &&
-//           !matchCompleted &&
-//           getMatchStatus(selectedMatch) !== "LIVE" &&
-//           !score.runs &&
-//           !inningsCompleted && (
-//             <section className="start-match-card">
-//               <div className="start-match-icon">
-//                 <Play size={30} />
-//               </div>
-
-//               <div className="start-match-content">
-//                 <span className="eyebrow">MATCH READY</span>
-
-//                 <h2>
-//                   {getTeamName(selectedMatch, 1)}
-//                   <span> vs </span>
-//                   {getTeamName(selectedMatch, 2)}
-//                 </h2>
-
-//                 <p>Start the match to begin live scoring.</p>
-//               </div>
-
-//               {canUpdate && (
-//                 <button
-//                   className="primary-action-button"
-//                   onClick={handleStartMatch}
-//                   disabled={saving}
-//                 >
-//                   <Play size={17} />
-//                   Start Match
-//                 </button>
-//               )}
-//             </section>
-//           )}
-
-//         {/* =================================================
-//             LIVE / COMPLETED SCORECARD
-//         ================================================= */}
-
-//         {selectedMatch &&
-//           (getMatchStatus(selectedMatch) === "LIVE" ||
-//             getMatchStatus(selectedMatch) === "COMPLETED" ||
-//             score.runs > 0 ||
-//             inningsCompleted ||
-//             matchCompleted) && (
-//             <>
-//               {/* =================================================
-//                   MATCH COMPLETED RESULT
-//               ================================================= */}
-
-//               {matchCompleted && (
-//                 <section className="completed-result-banner">
-//                   <div className="completed-result-icon">
-//                     <Trophy size={28} />
-//                   </div>
-
-//                   <div className="completed-result-content">
-//                     <span className="completed-result-label">
-//                       MATCH COMPLETED
-//                     </span>
-
-//                     <h2>{matchResult?.winner || "Match Tied"}</h2>
-
-//                     <p>{matchResult?.result || "Match completed"}</p>
-//                   </div>
-
-//                   <button
-//                     className="secondary-action-button"
-//                     onClick={handleAnotherMatch}
-//                   >
-//                     <RotateCcw size={16} />
-//                     Another Match
-//                   </button>
-//                 </section>
-//               )}
-
-//               {matchCompleted &&
-//                 matchResult?.resultType === "TIED" &&
-//                 !superOverActive && (
-//                   <section className="match-controls-card">
-//                     <p>
-//                       The match is tied. Start a Super Over to decide the
-//                       winner.
-//                     </p>
-//                     <button
-//                       className="primary-action-button"
-//                       onClick={startSuperOver}
-//                       disabled={saving}
-//                     >
-//                       <Zap size={16} /> Start Super Over
-//                     </button>
-//                   </section>
-//                 )}
-
-//               {matchCompleted &&
-//                 matchResult?.resultType === "SUPER_OVER_TIED" && (
-//                   <section className="match-controls-card">
-//                     <p>
-//                       The Super Over is tied. Start another Super Over to decide
-//                       the winner.
-//                     </p>
-//                     <button
-//                       className="primary-action-button"
-//                       onClick={startSuperOver}
-//                       disabled={saving}
-//                     >
-//                       <Zap size={16} /> Start Another Super Over
-//                     </button>
-//                   </section>
-//                 )}
-
-//               {matchCompleted && matchResult && (
-//                 <section className="final-score-card">
-//                   <div className="final-score-team">
-//                     <span>{getTeamName(selectedMatch, 1)}</span>
-
-//                     <strong>{matchResult.firstInningsScore ?? "—"}</strong>
-//                   </div>
-
-//                   <div className="final-score-vs">VS</div>
-
-//                   <div className="final-score-team">
-//                     <span>{getTeamName(selectedMatch, 2)}</span>
-
-//                     <strong>{matchResult.secondInningsScore ?? "—"}</strong>
-//                   </div>
-//                 </section>
-//               )}
-
-//               {/* SCORE HERO */}
-
-//               <section className="score-hero">
-//                 <div className="score-hero-top">
-//                   <div>
-//                     <span className="eyebrow">
-//                       {superOverActive ? "SUPER OVER · " : ""}
-//                       {score.teamName || getTeamName(selectedMatch, 1)}
-//                     </span>
-
-//                     <h2>
-//                       {score.runs}
-//                       <span>/</span>
-//                       {score.wickets}
-//                     </h2>
-
-//                     <p>{score.overs} overs</p>
-//                   </div>
-
-//                   <div className="target-box">
-//                     <span>TARGET</span>
-
-//                     <strong>{score.target || "—"}</strong>
-//                   </div>
-//                 </div>
-
-//                 <div className="score-meta">
-//                   <div>
-//                     <Clock3 size={15} />
-//                     {score.overs} Overs
-//                   </div>
-
-//                   <div>
-//                     <Zap size={15} />
-//                     {score.balls} Legal Balls
-//                   </div>
-
-//                   <div>
-//                     <Flag size={15} />
-//                     {score.wickets} Wickets
-//                   </div>
-//                 </div>
-//               </section>
-
-//               {/* LAST ACTION */}
-
-//               {lastAction && (
-//                 <div className="last-action">
-//                   <Zap size={17} />
-
-//                   <span>{lastAction}</span>
-//                 </div>
-//               )}
-
-//               {/* =================================================
-//                   NEW BOWLER
-//               ================================================= */}
-
-//               {bowlerChangeRequired && (
-//                 <section className="new-bowler-card">
-//                   <div className="new-bowler-icon">
-//                     <Users size={23} />
-//                   </div>
-
-//                   <div className="new-bowler-text">
-//                     <span className="eyebrow">OVER COMPLETED</span>
-
-//                     <h3>Enter New Bowler</h3>
-
-//                     <p>The next legal delivery requires a new bowler.</p>
-//                   </div>
-
-//                   <div className="new-bowler-form">
-//                     <select
-//                       value={nextBowlerName}
-//                       onChange={(e) => setNextBowlerName(e.target.value)}
-//                       disabled={
-//                         playersLoading || bowlingTeamPlayers.length === 0
-//                       }
-//                     >
-//                       <option value="">
-//                         {playersLoading
-//                           ? "Loading bowlers..."
-//                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
-//                       </option>
-//                       {bowlingTeamPlayers.map((player) => (
-//                         <option key={player.id} value={player.name}>
-//                           {player.name}
-//                         </option>
-//                       ))}
-//                     </select>
-
-//                     <button onClick={changeBowler} disabled={saving}>
-//                       Save Bowler
-//                     </button>
-//                   </div>
-//                 </section>
-//               )}
-
-//               {/* =================================================
-//                   PLAYERS
-//               ================================================= */}
-
-//               <section className="players-grid">
-//                 {/* STRIKER */}
-
-//                 <div className="player-card striker-card">
-//                   <div className="player-card-header">
-//                     <span className="player-role">STRIKER</span>
-
-//                     <div className="batting-dot" />
-//                   </div>
-
-//                   <div className="player-name">
-//                     <User size={18} />
-
-//                     <select
-//                       value={strikerName}
-//                       onChange={(e) => setStrikerName(e.target.value)}
-//                       disabled={!canUpdate || matchCompleted || playersLoading}
-//                     >
-//                       <option value="">
-//                         {playersLoading
-//                           ? "Loading players..."
-//                           : `Select striker (${battingTeamNameForPlayers || "batting team"})`}
-//                       </option>
-//                       {battingTeamPlayers.map((player) => (
-//                         <option key={player.id} value={player.name}>
-//                           {player.name}
-//                         </option>
-//                       ))}
-//                     </select>
-//                   </div>
-
-//                   <div className="player-stat">
-//                     <strong>{score.striker?.runs || 0}</strong>
-
-//                     <span>({score.striker?.balls || 0})</span>
-//                   </div>
-
-//                   <div className="player-mini-stats">
-//                     <span>
-//                       4s <strong>{score.striker?.fours || 0}</strong>
-//                     </span>
-
-//                     <span>
-//                       6s <strong>{score.striker?.sixes || 0}</strong>
-//                     </span>
-//                   </div>
-//                 </div>
-
-//                 {/* NON STRIKER */}
-
-//                 <div className="player-card">
-//                   <div className="player-card-header">
-//                     <span className="player-role">NON-STRIKER</span>
-//                   </div>
-
-//                   <div className="player-name">
-//                     <User size={18} />
-
-//                     <select
-//                       value={nonStrikerName}
-//                       onChange={(e) => setNonStrikerName(e.target.value)}
-//                       disabled={!canUpdate || matchCompleted || playersLoading}
-//                     >
-//                       <option value="">
-//                         {playersLoading
-//                           ? "Loading players..."
-//                           : `Select non-striker (${battingTeamNameForPlayers || "batting team"})`}
-//                       </option>
-//                       {battingTeamPlayers
-//                         .filter((player) => player.name !== strikerName)
-//                         .map((player) => (
-//                           <option key={player.id} value={player.name}>
-//                             {player.name}
-//                           </option>
-//                         ))}
-//                     </select>
-//                   </div>
-
-//                   <div className="player-stat">
-//                     <strong>{score.nonStriker?.runs || 0}</strong>
-
-//                     <span>({score.nonStriker?.balls || 0})</span>
-//                   </div>
-
-//                   <div className="player-mini-stats">
-//                     <span>
-//                       4s <strong>{score.nonStriker?.fours || 0}</strong>
-//                     </span>
-
-//                     <span>
-//                       6s <strong>{score.nonStriker?.sixes || 0}</strong>
-//                     </span>
-//                   </div>
-//                 </div>
-
-//                 {/* BOWLER */}
-
-//                 <div className="player-card bowler-card">
-//                   <div className="player-card-header">
-//                     <span className="player-role">BOWLER</span>
-//                   </div>
-
-//                   <div className="player-name">
-//                     <User size={18} />
-
-//                     <select
-//                       value={bowlerName}
-//                       onChange={(e) => setBowlerName(e.target.value)}
-//                       disabled={!canUpdate || matchCompleted || playersLoading}
-//                     >
-//                       <option value="">
-//                         {playersLoading
-//                           ? "Loading bowlers..."
-//                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
-//                       </option>
-//                       {bowlingTeamPlayers.map((player) => (
-//                         <option key={player.id} value={player.name}>
-//                           {player.name}
-//                         </option>
-//                       ))}
-//                     </select>
-//                   </div>
-
-//                   <div className="bowler-stat-line">
-//                     <strong>{score.bowler?.runs || 0}</strong>
-
-//                     <span>runs</span>
-
-//                     <strong>{score.bowler?.wickets || 0}</strong>
-
-//                     <span>wickets</span>
-//                   </div>
-
-//                   <div className="bowler-final-overs">
-//                     <strong>{formatOvers(score.bowler?.balls || 0)}</strong>
-
-//                     <span>overs</span>
-//                   </div>
-//                 </div>
-//               </section>
-
-//               {/* =================================================
-//                   SCORING
-//               ================================================= */}
-
-//               {canUpdate && !matchCompleted && (
-//                 <section className="scoring-card">
-//                   <div className="scoring-header">
-//                     <div>
-//                       <span className="eyebrow">LIVE SCORING</span>
-
-//                       <h3>Record Delivery</h3>
-//                     </div>
-
-//                     <div className="selected-run">
-//                       Selected <strong>{selectedRuns}</strong>
-//                     </div>
-//                   </div>
-
-//                   {/* RUNS */}
-
-//                   <div className="run-buttons">
-//                     <button onClick={handleDotBall} className="run-button dot">
-//                       0
-//                     </button>
-
-//                     {[1, 2, 3, 4, 6].map((run) => (
-//                       <button
-//                         key={run}
-//                         onClick={() => handleRuns(run)}
-//                         className={`run-button ${
-//                           run === 4 ? "four" : run === 6 ? "six" : ""
-//                         }`}
-//                       >
-//                         {run}
-//                       </button>
-//                     ))}
-//                   </div>
-
-//                   {/* SIMPLE SPECIALS */}
-
-//                   <div className="special-buttons">
-//                     <button
-//                       className="special-button wide"
-//                       onClick={handleWide}
-//                     >
-//                       WD
-//                     </button>
-
-//                     <button
-//                       className="special-button no-ball"
-//                       onClick={handleNoBall}
-//                     >
-//                       NB
-//                     </button>
-
-//                     <button
-//                       className="special-button wicket"
-//                       onClick={handleWicket}
-//                     >
-//                       WICKET
-//                     </button>
-//                   </div>
-
-//                   {/* =================================================
-//                       MANUAL EXCEPTION
-//                   ================================================= */}
-
-//                   <div className="manual-exception-wrapper">
-//                     <button
-//                       className="manual-exception-toggle"
-//                       onClick={() => setShowExceptionPanel((prev) => !prev)}
-//                     >
-//                       <ShieldAlert size={18} />
-
-//                       <span>Manual Exception Scoring</span>
-
-//                       <ChevronDown
-//                         size={18}
-//                         className={showExceptionPanel ? "rotate" : ""}
-//                       />
-//                     </button>
-
-//                     {showExceptionPanel && (
-//                       <div className="manual-exception-panel">
-//                         <div className="exception-header">
-//                           <div>
-//                             <span className="eyebrow">ADVANCED SCORING</span>
-
-//                             <h4>Manual Exception</h4>
-
-//                             <p>
-//                               Record unusual delivery combinations manually.
-//                             </p>
-//                           </div>
-//                         </div>
-
-//                         {/* QUICK OPTIONS */}
-
-//                         <div className="exception-section">
-//                           <label>QUICK EXCEPTIONS</label>
-
-//                           <div className="exception-quick-grid">
-//                             <button
-//                               onClick={() => applyQuickException("NB_W")}
-//                               className="quick-exception danger"
-//                             >
-//                               NB + W
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("NB_4")}
-//                               className="quick-exception"
-//                             >
-//                               NB + 4
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("NB_6")}
-//                               className="quick-exception"
-//                             >
-//                               NB + 6
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("WD_W")}
-//                               className="quick-exception danger"
-//                             >
-//                               WD + W
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("WD_4")}
-//                               className="quick-exception"
-//                             >
-//                               WD + 4
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("WD_6")}
-//                               className="quick-exception"
-//                             >
-//                               WD + 6
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("1_W")}
-//                               className="quick-exception runout"
-//                             >
-//                               1 + W
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("2_W")}
-//                               className="quick-exception runout"
-//                             >
-//                               2 + W
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("3_W")}
-//                               className="quick-exception runout"
-//                             >
-//                               3 + W
-//                             </button>
-
-//                             <button
-//                               onClick={() => applyQuickException("W")}
-//                               className="quick-exception danger"
-//                             >
-//                               WICKET
-//                             </button>
-//                           </div>
-//                         </div>
-
-//                         {/* CUSTOM */}
-
-//                         <div className="exception-section">
-//                           <label>CUSTOM DELIVERY</label>
-
-//                           <div className="exception-input-grid">
-//                             <div className="exception-field">
-//                               <span>Delivery Type</span>
-
-//                               <select
-//                                 value={exceptionType}
-//                                 onChange={(e) =>
-//                                   setExceptionType(e.target.value)
-//                                 }
-//                               >
-//                                 <option value="NO_BALL">No Ball</option>
-
-//                                 <option value="WIDE">Wide</option>
-
-//                                 <option value="LEGAL_WICKET">
-//                                   Legal Ball + Wicket
-//                                 </option>
-
-//                                 <option value="RUN_OUT">Run Out</option>
-//                               </select>
-//                             </div>
-
-//                             <div className="exception-field">
-//                               <span>
-//                                 {exceptionType === "WIDE"
-//                                   ? "Additional Wide Runs"
-//                                   : "Batsman Runs"}
-//                               </span>
-
-//                               <input
-//                                 type="number"
-//                                 min="0"
-//                                 max="6"
-//                                 value={exceptionRuns}
-//                                 onChange={(e) =>
-//                                   setExceptionRuns(Number(e.target.value))
-//                                 }
-//                               />
-//                             </div>
-//                           </div>
-
-//                           {exceptionType !== "RUN_OUT" && (
-//                             <label className="exception-checkbox">
-//                               <input
-//                                 type="checkbox"
-//                                 checked={exceptionWicket}
-//                                 onChange={(e) =>
-//                                   setExceptionWicket(e.target.checked)
-//                                 }
-//                               />
-
-//                               <span>Wicket on this delivery</span>
-//                             </label>
-//                           )}
-
-//                           {(exceptionWicket || exceptionType === "RUN_OUT") && (
-//                             <div className="exception-field wicket-type-field">
-//                               <span>Wicket Type</span>
-
-//                               <select
-//                                 value={exceptionWicketType}
-//                                 onChange={(e) =>
-//                                   setExceptionWicketType(e.target.value)
-//                                 }
-//                               >
-//                                 <option value="RUN_OUT">Run Out</option>
-
-//                                 <option value="STUMPED">Stumped</option>
-
-//                                 <option value="CAUGHT">Caught</option>
-
-//                                 <option value="BOWLED">Bowled</option>
-
-//                                 <option value="LBW">LBW</option>
-
-//                                 <option value="HIT_WICKET">Hit Wicket</option>
-
-//                                 <option value="OTHER">Other</option>
-//                               </select>
-//                             </div>
-//                           )}
-
-//                           <div className="exception-field">
-//                             <span>Description</span>
-
-//                             <input
-//                               type="text"
-//                               value={exceptionDescription}
-//                               onChange={(e) =>
-//                                 setExceptionDescription(e.target.value)
-//                               }
-//                               placeholder="Optional note..."
-//                             />
-//                           </div>
-//                         </div>
-
-//                         {/* PREVIEW */}
-
-//                         <div className="exception-preview">
-//                           <div>
-//                             <span>BALL DISPLAY</span>
-
-//                             <strong>{exceptionPreview.label}</strong>
-//                           </div>
-
-//                           <div>
-//                             <span>TEAM RUNS</span>
-
-//                             <strong>+{exceptionPreview.totalRuns}</strong>
-//                           </div>
-
-//                           <div>
-//                             <span>BATSMAN RUNS</span>
-
-//                             <strong>+{exceptionPreview.batsmanRuns}</strong>
-//                           </div>
-
-//                           <div>
-//                             <span>BALL</span>
-
-//                             <strong>
-//                               {exceptionPreview.legal ? "LEGAL" : "ILLEGAL"}
-//                             </strong>
-//                           </div>
-//                         </div>
-
-//                         <button
-//                           className="record-exception-button"
-//                           onClick={recordManualException}
-//                           disabled={saving}
-//                         >
-//                           <Save size={17} />
-//                           Record Exception
-//                         </button>
-//                       </div>
-//                     )}
-//                   </div>
-//                 </section>
-//               )}
-
-//               {/* =================================================
-//                   HISTORY
-//               ================================================= */}
-
-//               <section className="history-card">
-//                 <div className="history-header">
-//                   <div>
-//                     <span className="eyebrow">DELIVERY HISTORY</span>
-
-//                     <h3>Recent Balls</h3>
-//                   </div>
-
-//                   <History size={20} />
-//                 </div>
-
-//                 {history.length === 0 ? (
-//                   <div className="empty-history">No deliveries recorded.</div>
-//                 ) : (
-//                   <div className="history-list">
-//                     {history
-//                       .slice(-12)
-//                       .reverse()
-//                       .map((ball) => (
-//                         <div key={ball.id} className="history-row">
-//                           <div className="history-ball">{ball.label}</div>
-
-//                           <div className="history-info">
-//                             <strong>{ball.striker || "Striker"}</strong>
-
-//                             <span>{ball.timestamp}</span>
-//                           </div>
-
-//                           <div className="history-runs">+{ball.teamRuns}</div>
-//                         </div>
-//                       ))}
-//                   </div>
-//                 )}
-
-//                 {canUpdate && !matchCompleted && history.length > 0 && (
-//                   <button
-//                     className="undo-button"
-//                     onClick={undoLastBall}
-//                     disabled={saving}
-//                   >
-//                     <RotateCcw size={16} />
-//                     Undo Last Ball
-//                   </button>
-//                 )}
-//               </section>
-
-//               {/* =================================================
-//                   INNINGS CONTROLS
-//               ================================================= */}
-
-//               {canUpdate && !matchCompleted && (
-//                 <section className="match-controls-card">
-//                   <button
-//                     className="secondary-action-button"
-//                     onClick={endFirstInnings}
-//                     disabled={saving || inningsCompleted}
-//                   >
-//                     <Flag size={16} />
-//                     {superOverActive
-//                       ? `End Super Over Innings ${superOverInningsNumber % 2 === 1 ? "1" : "2"}`
-//                       : "End First Innings"}
-//                   </button>
-
-//                   {inningsCompleted && !matchCompleted && (
-//                     <button
-//                       className="primary-action-button"
-//                       onClick={startSecondInnings}
-//                       disabled={saving}
-//                     >
-//                       <Play size={16} />
-//                       {superOverActive
-//                         ? "Start Super Over Innings 2"
-//                         : "Start Second Innings"}
-//                     </button>
-//                   )}
-
-//                   <button
-//                     className="complete-button"
-//                     onClick={completeMatch}
-//                     disabled={saving || matchCompleted}
-//                   >
-//                     <Trophy size={16} />
-//                     Complete Match
-//                   </button>
-//                 </section>
-//               )}
-//             </>
-//           )}
-//       </main>
-//       <MatchScorecard
-//         history={history}
-//         score={score}
-//         selectedMatch={selectedMatch}
-//         strikerName={strikerName}
-//         nonStrikerName={nonStrikerName}
-//       />
-
-//       {/* =================================================
-//                   CURRENT OVER
-//               ================================================= */}
-
-//       <section className="current-over-card">
-//         <div className="current-over-header">
-//           <div>
-//             <span className="eyebrow">BALL BY BALL</span>
-
-//             <h3>Current Over</h3>
-//           </div>
-
-//           <div className="over-number">
-//             Over{" "}
-//             {Math.floor(Number(score.balls || 0) / 6) +
-//               (Number(score.balls || 0) % 6 === 0 ? 0 : 1)}
-//           </div>
-//         </div>
-
-//         <div className="current-over-balls">
-//           {currentOverBalls.length === 0 && (
-//             <div className="empty-over">No deliveries recorded yet</div>
-//           )}
-
-//           {currentOverBalls.map((ball) => (
-//             <div
-//               key={ball.id}
-//               className={`ball-result ${
-//                 ball.wicket ? "ball-wicket" : ""
-//               } ${!ball.legalBall ? "ball-extra" : ""}`}
-//               title={ball.description || ball.label}
-//             >
-//               <strong>{ball.label}</strong>
-
-//               {ball.wicket && <span className="ball-wicket-mark">W</span>}
-//             </div>
-//           ))}
-//         </div>
-
-//         <div className="over-legend">
-//           <span>
-//             <i className="legend-dot legal" />
-//             Legal
-//           </span>
-
-//           <span>
-//             <i className="legend-dot extra" />
-//             Extra
-//           </span>
-
-//           <span>
-//             <i className="legend-dot wicket" />
-//             Wicket
-//           </span>
-//         </div>
-//       </section>
-
-//       {/* =====================================================
-//           LOADING
-//       ===================================================== */}
-
-//       {(loading || saving) && (
-//         <div className="loading-overlay">
-//           <div className="loading-card">
-//             <div className="loading-spinner" />
-
-//             <strong>
-//               {saving ? "Saving score..." : "Loading scoreboard..."}
-//             </strong>
-
-//             <span>Please wait</span>
-//           </div>
-//         </div>
-//       )}
-//       <style>
-//         {`
-// /* =========================================================
-//    CRICKET COMMAND CENTER
-//    PREMIUM SCOREBOARD UI
-// ========================================================= */
-
-// :root {
-//   --sb-bg: #070a10;
-//   --sb-bg-2: #0b1018;
-//   --sb-card: rgba(15, 21, 31, 0.88);
-//   --sb-card-2: rgba(20, 27, 39, 0.94);
-//   --sb-border: rgba(255, 255, 255, 0.09);
-//   --sb-border-light: rgba(255, 255, 255, 0.14);
-
-//   --sb-text: #f8fafc;
-//   --sb-muted: #8d99aa;
-//   --sb-soft: #b6c0cf;
-
-//   --sb-green: #22c55e;
-//   --sb-green-2: #16a34a;
-//   --sb-green-soft: rgba(34, 197, 94, 0.14);
-
-//   --sb-blue: #38bdf8;
-//   --sb-blue-soft: rgba(56, 189, 248, 0.14);
-
-//   --sb-yellow: #facc15;
-//   --sb-yellow-soft: rgba(250, 204, 21, 0.14);
-
-//   --sb-red: #ef4444;
-//   --sb-red-soft: rgba(239, 68, 68, 0.14);
-
-//   --sb-purple: #a78bfa;
-//   --sb-purple-soft: rgba(167, 139, 250, 0.14);
-
-//   --sb-shadow:
-//     0 25px 70px rgba(0, 0, 0, 0.38),
-//     0 5px 20px rgba(0, 0, 0, 0.2);
-
-//   --sb-radius: 22px;
-// }
-
-// /* =========================================
-//    MATCH SCORECARD
-// ========================================= */
-
-// .match-scorecard {
-//   width: 100%;
-//   margin-bottom: 24px;
-//   padding: 24px;
-//   background: linear-gradient(145deg, #17212b, #101820);
-//   border: 1px solid rgba(255, 255, 255, 0.08);
-//   border-radius: 18px;
-//   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-//   color: #f1f5f9;
-//   box-sizing: border-box;
-// }
-
-// /* =========================================
-//    CURRENT OVER CARD
-// ========================================= */
-
-// .current-over-card {
-//   width: 100%;
-//   margin: 22px 0;
-//   padding: 24px;
-//   background: linear-gradient(145deg, #17212b, #101820);
-//   border: 1px solid rgba(255, 255, 255, 0.09);
-//   border-radius: 18px;
-//   color: #f1f5f9;
-//   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-//   box-sizing: border-box;
-//   transition: border-color 0.25s ease,
-//               transform 0.25s ease;
-// }
-
-// .current-over-card:hover {
-//   border-color: rgba(34, 197, 94, 0.35);
-// }
-
-// .current-over-header {
-//   display: flex;
-//   justify-content: space-between;
-//   align-items: center;
-//   gap: 16px;
-//   margin-bottom: 24px;
-// }
-
-// .current-over-header .eyebrow {
-//   display: inline-block;
-//   margin-bottom: 7px;
-//   color: #22c55e;
-//   font-size: 11px;
-//   font-weight: 800;
-//   letter-spacing: 2px;
-//   text-transform: uppercase;
-// }
-
-// .current-over-header h3 {
-//   margin: 0;
-//   color: #ffffff;
-//   font-size: 23px;
-//   font-weight: 750;
-//   letter-spacing: -0.5px;
-// }
-
-// /* Over number badge */
-
-// .over-number {
-//   flex-shrink: 0;
-//   padding: 10px 16px;
-//   background: rgba(34, 197, 94, 0.12);
-//   border: 1px solid rgba(34, 197, 94, 0.3);
-//   border-radius: 10px;
-//   color: #4ade80;
-//   font-size: 13px;
-//   font-weight: 750;
-// }
-
-// /* =========================================
-//    BALL-BY-BALL RESULTS
-// ========================================= */
-
-// .current-over-balls {
-//   display: flex;
-//   align-items: center;
-//   flex-wrap: wrap;
-//   gap: 14px;
-//   min-height: 68px;
-//   padding: 18px;
-//   background: rgba(0, 0, 0, 0.18);
-//   border: 1px solid rgba(255, 255, 255, 0.06);
-//   border-radius: 14px;
-// }
-
-// .ball-result {
-//   position: relative;
-//   display: flex;
-//   justify-content: center;
-//   align-items: center;
-//   width: 48px;
-//   height: 48px;
-//   flex-shrink: 0;
-//   background: #263544;
-//   border: 1px solid rgba(255, 255, 255, 0.12);
-//   border-radius: 50%;
-//   color: #f8fafc;
-//   font-size: 15px;
-//   font-weight: 800;
-//   box-sizing: border-box;
-//   transition: transform 0.2s ease,
-//               box-shadow 0.2s ease;
-// }
-
-// .ball-result:hover {
-//   transform: translateY(-3px);
-//   box-shadow: 0 5px 14px rgba(0, 0, 0, 0.25);
-// }
-
-// /* Wicket ball */
-
-// .ball-result.ball-wicket {
-//   background: #dc2626;
-//   border-color: #f87171;
-//   color: #ffffff;
-//   box-shadow: 0 0 12px rgba(239, 68, 68, 0.2);
-// }
-
-// /* Extra delivery */
-
-// .ball-result.ball-extra {
-//   border: 2px dashed #f59e0b;
-//   color: #fcd34d;
-// }
-
-// /* Wicket marker */
-
-// .ball-wicket-mark {
-//   position: absolute;
-//   top: -8px;
-//   right: -7px;
-//   display: flex;
-//   justify-content: center;
-//   align-items: center;
-//   width: 20px;
-//   height: 20px;
-//   background: #ffffff;
-//   border: 2px solid #dc2626;
-//   border-radius: 50%;
-//   color: #dc2626;
-//   font-size: 10px;
-//   font-weight: 900;
-// }
-
-// /* Empty over message */
-
-// .empty-over {
-//   width: 100%;
-//   padding: 12px 8px;
-//   color: #94a3b8;
-//   font-size: 13px;
-//   text-align: center;
-// }
-
-// /* =========================================
-//    OVER LEGEND
-// ========================================= */
-
-// .over-legend {
-//   display: flex;
-//   align-items: center;
-//   flex-wrap: wrap;
-//   gap: 22px;
-//   margin-top: 20px;
-//   padding-top: 16px;
-//   border-top: 1px solid rgba(255, 255, 255, 0.08);
-// }
-
-// .over-legend span {
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 8px;
-//   color: #cbd5e1;
-//   font-size: 12px;
-//   font-weight: 600;
-// }
-
-// .legend-dot {
-//   display: inline-block;
-//   width: 9px;
-//   height: 9px;
-//   border-radius: 50%;
-// }
-
-// .legend-dot.legal {
-//   background: #22c55e;
-// }
-
-// .legend-dot.extra {
-//   background: #f59e0b;
-// }
-
-// .legend-dot.wicket {
-//   background: #ef4444;
-// }
-
-// /* =========================================
-//    RESPONSIVE DESIGN
-// ========================================= */
-
-// @media (max-width: 768px) {
-//   .current-over-card,
-//   .match-scorecard {
-//     padding: 18px;
-//     border-radius: 14px;
-//   }
-
-//   .current-over-header {
-//     margin-bottom: 18px;
-//   }
-
-//   .current-over-header h3 {
-//     font-size: 20px;
-//   }
-
-//   .current-over-balls {
-//     gap: 12px;
-//     padding: 14px;
-//   }
-
-//   .ball-result {
-//     width: 43px;
-//     height: 43px;
-//     font-size: 14px;
-//   }
-
-//   .over-legend {
-//     gap: 15px;
-//   }
-// }
-
-// @media (max-width: 480px) {
-//   .current-over-card,
-//   .match-scorecard {
-//     padding: 14px;
-//   }
-
-//   .current-over-header h3 {
-//     font-size: 18px;
-//   }
-
-//   .current-over-header .eyebrow {
-//     font-size: 10px;
-//     letter-spacing: 1.5px;
-//   }
-
-//   .over-number {
-//     padding: 8px 10px;
-//     font-size: 11px;
-//   }
-
-//   .current-over-balls {
-//     gap: 10px;
-//     padding: 12px;
-//   }
-
-//   .ball-result {
-//     width: 38px;
-//     height: 38px;
-//     font-size: 12px;
-//   }
-
-//   .ball-wicket-mark {
-//     width: 17px;
-//     height: 17px;
-//     top: -6px;
-//     right: -6px;
-//     font-size: 9px;
-//   }
-
-//   .over-legend {
-//     gap: 12px;
-//   }
-
-//   .over-legend span {
-//     gap: 6px;
-//     font-size: 11px;
-//   }
-// }
-
-// /* =========================================================
-//    PAGE
-// ========================================================= */
-
-// .scoreboard-page {
-//   min-height: 100vh;
-//   color: var(--sb-text);
-
-//   background:
-//     radial-gradient(
-//       circle at 8% 5%,
-//       rgba(34, 197, 94, 0.08),
-//       transparent 28%
-//     ),
-//     radial-gradient(
-//       circle at 92% 12%,
-//       rgba(56, 189, 248, 0.07),
-//       transparent 25%
-//     ),
-//     radial-gradient(
-//       circle at 50% 100%,
-//       rgba(167, 139, 250, 0.05),
-//       transparent 30%
-//     ),
-//     linear-gradient(
-//       135deg,
-//       #05070b 0%,
-//       #080d14 45%,
-//       #06090f 100%
-//     );
-
-//   position: relative;
-//   overflow-x: hidden;
-//   padding-bottom: 60px;
-
-//   font-family:
-//     Inter,
-//     ui-sans-serif,
-//     system-ui,
-//     -apple-system,
-//     BlinkMacSystemFont,
-//     "Segoe UI",
-//     sans-serif;
-// }
-
-// .scoreboard-page::before {
-//   content: "";
-//   position: fixed;
-//   inset: 0;
-//   pointer-events: none;
-//   opacity: 0.22;
-
-//   background-image:
-//     linear-gradient(
-//       rgba(255, 255, 255, 0.018) 1px,
-//       transparent 1px
-//     ),
-//     linear-gradient(
-//       90deg,
-//       rgba(255, 255, 255, 0.018) 1px,
-//       transparent 1px
-//     );
-
-//   background-size: 45px 45px;
-
-//   mask-image: linear-gradient(
-//     to bottom,
-//     black,
-//     transparent 85%
-//   );
-// }
-
-// /* =========================================================
-//    HEADER
-// ========================================================= */
-
-// .scoreboard-header {
-//   position: sticky;
-//   top: 0;
-//   z-index: 50;
-
-//   min-height: 82px;
-//   padding: 15px clamp(20px, 4vw, 55px);
-
-//   display: flex;
-//   align-items: center;
-//   justify-content: space-between;
-//   gap: 20px;
-
-//   background: rgba(6, 9, 14, 0.82);
-//   border-bottom: 1px solid var(--sb-border);
-
-//   backdrop-filter: blur(24px);
-//   -webkit-backdrop-filter: blur(24px);
-
-//   box-shadow:
-//     0 10px 35px rgba(0, 0, 0, 0.2);
-// }
-
-// .header-left {
-//   display: flex;
-//   align-items: center;
-//   gap: 28px;
-//   min-width: 0;
-// }
-
-// .back-button {
-//   height: 42px;
-
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 9px;
-
-//   padding: 0 15px;
-
-//   color: #dbe4ef;
-//   background: rgba(255, 255, 255, 0.045);
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: 12px;
-
-//   font-size: 13px;
-//   font-weight: 700;
-
-//   cursor: pointer;
-
-//   transition:
-//     transform 0.2s ease,
-//     background 0.2s ease,
-//     border-color 0.2s ease;
-// }
-
-// .back-button:hover {
-//   transform: translateX(-2px);
-
-//   background: rgba(255, 255, 255, 0.08);
-//   border-color: var(--sb-border-light);
-// }
-
-// .page-brand {
-//   display: flex;
-//   align-items: center;
-//   gap: 13px;
-// }
-
-// .brand-icon {
-//   width: 46px;
-//   height: 46px;
-
-//   display: grid;
-//   place-items: center;
-
-//   border-radius: 14px;
-
-//   color: #fff;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       #22c55e,
-//       #15803d
-//     );
-
-//   box-shadow:
-//     0 8px 30px rgba(34, 197, 94, 0.25),
-//     inset 0 1px 0 rgba(255, 255, 255, 0.2);
-// }
-
-// .page-brand h1 {
-//   margin: 0;
-
-//   font-size: clamp(18px, 2vw, 22px);
-//   line-height: 1.15;
-
-//   font-weight: 800;
-//   letter-spacing: -0.03em;
-// }
-
-// .page-brand p {
-//   margin: 5px 0 0;
-
-//   color: var(--sb-muted);
-
-//   font-size: 11px;
-//   font-weight: 700;
-//   letter-spacing: 0.13em;
-//   text-transform: uppercase;
-// }
-
-// .header-right {
-//   display: flex;
-//   align-items: center;
-//   gap: 10px;
-// }
-
-// .role-badge {
-//   min-height: 37px;
-
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 8px;
-
-//   padding: 0 13px;
-
-//   border-radius: 999px;
-
-//   color: #dbeafe;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(56, 189, 248, 0.14),
-//       rgba(167, 139, 250, 0.1)
-//     );
-
-//   border: 1px solid rgba(125, 211, 252, 0.18);
-
-//   font-size: 11px;
-//   font-weight: 800;
-//   letter-spacing: 0.09em;
-// }
-
-// /* =========================================================
-//    MAIN
-// ========================================================= */
-
-// .scoreboard-content {
-//   position: relative;
-//   z-index: 2;
-
-//   width: min(1280px, calc(100% - 40px));
-
-//   margin: 30px auto 0;
-// }
-
-// /* =========================================================
-//    EYEBROW
-// ========================================================= */
-
-// .eyebrow {
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 7px;
-
-//   color: #7dd3fc;
-
-//   font-size: 10px;
-//   font-weight: 900;
-//   letter-spacing: 0.17em;
-//   text-transform: uppercase;
-// }
-
-// /* =========================================================
-//    ERROR
-// ========================================================= */
-
-// .error-banner {
-//   min-height: 54px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 12px;
-
-//   margin-bottom: 20px;
-//   padding: 12px 16px;
-
-//   color: #fecaca;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(127, 29, 29, 0.4),
-//       rgba(69, 10, 10, 0.55)
-//     );
-
-//   border: 1px solid rgba(248, 113, 113, 0.2);
-//   border-radius: 15px;
-
-//   box-shadow:
-//     0 15px 35px rgba(127, 29, 29, 0.12);
-// }
-
-// .error-banner span {
-//   flex: 1;
-//   font-size: 13px;
-//   font-weight: 600;
-// }
-
-// .error-banner button {
-//   width: 32px;
-//   height: 32px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #fecaca;
-//   background: rgba(255, 255, 255, 0.06);
-
-//   border: 0;
-//   border-radius: 9px;
-
-//   cursor: pointer;
-// }
-
-// /* =========================================================
-//    MATCH SELECTOR
-// ========================================================= */
-
-// .match-selector-card {
-//   position: relative;
-//   overflow: hidden;
-
-//   padding: 28px;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(18, 25, 37, 0.96),
-//       rgba(10, 15, 23, 0.96)
-//     );
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: var(--sb-radius);
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .match-selector-card::before {
-//   content: "";
-
-//   position: absolute;
-//   top: -100px;
-//   right: -80px;
-
-//   width: 260px;
-//   height: 260px;
-
-//   border-radius: 50%;
-
-//   background:
-//     radial-gradient(
-//       circle,
-//       rgba(34, 197, 94, 0.11),
-//       transparent 68%
-//     );
-
-//   pointer-events: none;
-// }
-
-// .section-heading {
-//   position: relative;
-//   z-index: 1;
-
-//   display: flex;
-//   align-items: flex-start;
-//   justify-content: space-between;
-//   gap: 20px;
-// }
-
-// .section-heading h2 {
-//   margin: 7px 0 6px;
-
-//   font-size: 25px;
-//   line-height: 1.15;
-
-//   letter-spacing: -0.04em;
-// }
-
-// .section-heading p {
-//   margin: 0;
-
-//   max-width: 600px;
-
-//   color: var(--sb-muted);
-
-//   font-size: 13px;
-//   line-height: 1.6;
-// }
-
-// .live-indicator {
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 8px;
-
-//   padding: 8px 11px;
-
-//   color: #86efac;
-
-//   background: var(--sb-green-soft);
-
-//   border: 1px solid rgba(34, 197, 94, 0.18);
-//   border-radius: 999px;
-
-//   font-size: 10px;
-//   font-weight: 900;
-//   letter-spacing: 0.12em;
-//   white-space: nowrap;
-// }
-
-// .live-indicator span {
-//   width: 7px;
-//   height: 7px;
-
-//   border-radius: 50%;
-
-//   background: var(--sb-green);
-
-//   box-shadow:
-//     0 0 0 4px rgba(34, 197, 94, 0.08),
-//     0 0 16px rgba(34, 197, 94, 0.7);
-
-//   animation: livePulse 1.8s infinite;
-// }
-
-// @keyframes livePulse {
-//   0%,
-//   100% {
-//     opacity: 1;
-//     transform: scale(1);
-//   }
-
-//   50% {
-//     opacity: 0.55;
-//     transform: scale(0.8);
-//   }
-// }
-
-// .match-select-wrapper {
-//   position: relative;
-//   margin-top: 24px;
-// }
-
-// .match-select-wrapper select {
-//   width: 100%;
-//   height: 56px;
-
-//   appearance: none;
-//   -webkit-appearance: none;
-
-//   padding: 0 52px 0 17px;
-
-//   color: #f8fafc;
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(255, 255, 255, 0.065),
-//       rgba(255, 255, 255, 0.025)
-//     );
-
-//   border: 1px solid var(--sb-border-light);
-//   border-radius: 14px;
-
-//   outline: none;
-
-//   font-size: 14px;
-//   font-weight: 700;
-
-//   cursor: pointer;
-
-//   transition:
-//     border-color 0.2s ease,
-//     box-shadow 0.2s ease,
-//     background 0.2s ease;
-// }
-
-// .match-select-wrapper select:hover {
-//   background: rgba(255, 255, 255, 0.07);
-// }
-
-// .match-select-wrapper select:focus {
-//   border-color: rgba(34, 197, 94, 0.55);
-
-//   box-shadow:
-//     0 0 0 4px rgba(34, 197, 94, 0.08);
-// }
-
-// .match-select-wrapper select option {
-//   color: #111827;
-//   background: #fff;
-// }
-
-// .match-select-wrapper > svg {
-//   position: absolute;
-
-//   right: 17px;
-//   top: 50%;
-
-//   transform: translateY(-50%);
-
-//   color: #9ca3af;
-
-//   pointer-events: none;
-// }
-
-// /* =========================================================
-//    EMPTY STATE
-// ========================================================= */
-
-// .empty-scoreboard-card {
-//   margin-top: 22px;
-//   padding: 70px 30px;
-
-//   text-align: center;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(17, 24, 36, 0.94),
-//       rgba(9, 13, 21, 0.94)
-//     );
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: var(--sb-radius);
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .empty-icon {
-//   width: 78px;
-//   height: 78px;
-
-//   margin: 0 auto 20px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #67e8f9;
-
-//   background:
-//     radial-gradient(
-//       circle,
-//       rgba(34, 211, 238, 0.12),
-//       rgba(34, 211, 238, 0.025)
-//     );
-
-//   border: 1px solid rgba(34, 211, 238, 0.14);
-//   border-radius: 24px;
-// }
-
-// .empty-scoreboard-card h2 {
-//   margin: 0 0 8px;
-
-//   font-size: 21px;
-//   letter-spacing: -0.025em;
-// }
-
-// .empty-scoreboard-card p {
-//   margin: 0;
-
-//   color: var(--sb-muted);
-//   font-size: 13px;
-// }
-
-// /* =========================================================
-//    START MATCH
-// ========================================================= */
-
-// .start-match-card {
-//   position: relative;
-
-//   margin-top: 22px;
-//   padding: 25px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 20px;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(15, 30, 23, 0.96),
-//       rgba(10, 18, 20, 0.96)
-//     );
-
-//   border: 1px solid rgba(34, 197, 94, 0.16);
-//   border-radius: var(--sb-radius);
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .start-match-icon {
-//   width: 62px;
-//   height: 62px;
-
-//   flex: 0 0 62px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #86efac;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(34, 197, 94, 0.2),
-//       rgba(22, 163, 74, 0.07)
-//     );
-
-//   border: 1px solid rgba(34, 197, 94, 0.18);
-//   border-radius: 18px;
-// }
-
-// .start-match-content {
-//   flex: 1;
-// }
-
-// .start-match-content h2 {
-//   margin: 6px 0 5px;
-
-//   font-size: 21px;
-//   letter-spacing: -0.03em;
-// }
-
-// .start-match-content h2 span {
-//   color: var(--sb-muted);
-//   font-weight: 500;
-// }
-
-// .start-match-content p {
-//   margin: 0;
-
-//   color: var(--sb-muted);
-//   font-size: 13px;
-// }
-
-// /* =========================================================
-//    BUTTONS
-// ========================================================= */
-
-// .primary-action-button,
-// .secondary-action-button,
-// .complete-button,
-// .undo-button,
-// .record-exception-button,
-// .new-bowler-form button {
-//   display: inline-flex;
-//   align-items: center;
-//   justify-content: center;
-//   gap: 8px;
-
-//   border: 0;
-
-//   font-family: inherit;
-//   font-size: 12px;
-//   font-weight: 800;
-
-//   cursor: pointer;
-
-//   transition:
-//     transform 0.2s ease,
-//     box-shadow 0.2s ease,
-//     background 0.2s ease,
-//     border-color 0.2s ease;
-// }
-
-// .primary-action-button {
-//   min-height: 46px;
-//   padding: 0 18px;
-
-//   color: #04110a;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       #4ade80,
-//       #16a34a
-//     );
-
-//   border-radius: 12px;
-
-//   box-shadow:
-//     0 10px 30px rgba(34, 197, 94, 0.18);
-// }
-
-// .primary-action-button:hover {
-//   transform: translateY(-2px);
-
-//   box-shadow:
-//     0 15px 35px rgba(34, 197, 94, 0.28);
-// }
-
-// .secondary-action-button {
-//   min-height: 43px;
-//   padding: 0 15px;
-
-//   color: #dbeafe;
-
-//   background: rgba(255, 255, 255, 0.055);
-
-//   border: 1px solid var(--sb-border-light);
-//   border-radius: 11px;
-// }
-
-// .secondary-action-button:hover {
-//   transform: translateY(-1px);
-//   background: rgba(255, 255, 255, 0.09);
-// }
-
-// .complete-button {
-//   min-height: 43px;
-//   padding: 0 17px;
-
-//   color: #fff;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       #ef4444,
-//       #b91c1c
-//     );
-
-//   border-radius: 11px;
-
-//   box-shadow:
-//     0 10px 25px rgba(239, 68, 68, 0.14);
-// }
-
-// .complete-button:hover {
-//   transform: translateY(-1px);
-
-//   box-shadow:
-//     0 15px 30px rgba(239, 68, 68, 0.22);
-// }
-
-// button:disabled {
-//   cursor: not-allowed;
-//   opacity: 0.5;
-//   transform: none !important;
-// }
-
-// /* =========================================================
-//    COMPLETED RESULT BANNER
-// ========================================================= */
-
-// .completed-result-banner {
-//   margin-top: 22px;
-//   padding: 20px 22px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 16px;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(34, 197, 94, 0.13),
-//       rgba(15, 21, 31, 0.96)
-//     );
-
-//   border: 1px solid rgba(34, 197, 94, 0.24);
-//   border-radius: var(--sb-radius);
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .completed-result-icon {
-//   width: 54px;
-//   height: 54px;
-//   flex-shrink: 0;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #4ade80;
-
-//   background: rgba(34, 197, 94, 0.13);
-//   border: 1px solid rgba(34, 197, 94, 0.22);
-//   border-radius: 16px;
-// }
-
-// .completed-result-content {
-//   flex: 1;
-//   min-width: 0;
-// }
-
-// .completed-result-label {
-//   display: block;
-//   margin-bottom: 5px;
-
-//   color: #4ade80;
-//   font-size: 10px;
-//   font-weight: 900;
-//   letter-spacing: 0.16em;
-// }
-
-// .completed-result-content h2 {
-//   margin: 0;
-//   color: #f8fafc;
-//   font-size: 23px;
-//   font-weight: 900;
-//   letter-spacing: -0.03em;
-// }
-
-// .completed-result-content p {
-//   margin: 5px 0 0;
-//   color: var(--sb-muted);
-//   font-size: 14px;
-//   font-weight: 700;
-// }
-
-// .final-score-card {
-//   margin-top: 16px;
-//   padding: 24px;
-
-//   display: grid;
-//   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-//   align-items: center;
-//   gap: 24px;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(20, 27, 39, 0.96),
-//       rgba(10, 15, 23, 0.96)
-//     );
-
-//   border: 1px solid rgba(255, 255, 255, 0.08);
-//   border-radius: var(--sb-radius);
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .final-score-team {
-//   display: flex;
-//   flex-direction: column;
-//   gap: 6px;
-// }
-
-// .final-score-team:first-child {
-//   text-align: left;
-// }
-
-// .final-score-team:last-child {
-//   text-align: right;
-// }
-
-// .final-score-team span {
-//   color: var(--sb-muted);
-//   font-size: 11px;
-//   font-weight: 800;
-//   letter-spacing: 0.08em;
-//   text-transform: uppercase;
-// }
-
-// .final-score-team strong {
-//   color: #f8fafc;
-//   font-size: 38px;
-//   font-weight: 900;
-//   line-height: 1;
-//   font-variant-numeric: tabular-nums;
-// }
-
-// .final-score-vs {
-//   color: #657184;
-//   font-size: 11px;
-//   font-weight: 900;
-//   letter-spacing: 0.12em;
-// }
-
-// .bowler-final-overs {
-//   margin-top: 10px;
-//   display: inline-flex;
-//   align-items: baseline;
-//   gap: 6px;
-// }
-
-// .bowler-final-overs strong {
-//   color: #f8fafc;
-//   font-size: 18px;
-//   font-weight: 900;
-//   font-variant-numeric: tabular-nums;
-// }
-
-// .bowler-final-overs span {
-//   color: #7e8999;
-//   font-size: 10px;
-//   font-weight: 800;
-//   text-transform: uppercase;
-// }
-
-// .selection-required-message {
-//   display: flex;
-//   align-items: center;
-//   gap: 12px;
-//   margin-top: 14px;
-//   padding: 14px 16px;
-//   border-radius: 14px;
-//   color: #cbd5e1;
-//   background: rgba(56, 189, 248, 0.07);
-//   border: 1px solid rgba(56, 189, 248, 0.15);
-// }
-
-// .selection-required-message svg {
-//   flex-shrink: 0;
-//   color: #38bdf8;
-// }
-
-// .selection-required-message div {
-//   display: flex;
-//   flex-direction: column;
-//   gap: 3px;
-// }
-
-// .selection-required-message strong {
-//   color: #f8fafc;
-//   font-size: 13px;
-// }
-
-// .selection-required-message span {
-//   color: #8290a2;
-//   font-size: 12px;
-// }
-
-// /* =========================================================
-//    COMPLETED MATCH
-// ========================================================= */
-
-// .completed-match-card {
-//   margin-top: 22px;
-//   padding: 27px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 20px;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(35, 29, 10, 0.94),
-//       rgba(20, 17, 10, 0.96)
-//     );
-
-//   border: 1px solid rgba(250, 204, 21, 0.17);
-//   border-radius: var(--sb-radius);
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .completed-icon {
-//   width: 62px;
-//   height: 62px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #fde68a;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(250, 204, 21, 0.16),
-//       rgba(180, 83, 9, 0.08)
-//     );
-
-//   border: 1px solid rgba(250, 204, 21, 0.17);
-//   border-radius: 18px;
-// }
-
-// .completed-match-card > div:nth-child(2) {
-//   flex: 1;
-// }
-
-// .completed-match-card h2 {
-//   margin: 5px 0;
-
-//   font-size: 21px;
-//   letter-spacing: -0.03em;
-// }
-
-// .completed-match-card h2 span {
-//   color: var(--sb-muted);
-//   font-weight: 500;
-// }
-
-// .completed-match-card p {
-//   margin: 0;
-
-//   color: var(--sb-muted);
-//   font-size: 13px;
-// }
-
-// /* =========================================================
-//    SCORE HERO
-// ========================================================= */
-
-// .score-hero {
-//   position: relative;
-//   overflow: hidden;
-
-//   margin-top: 22px;
-//   padding: 30px;
-
-//   background:
-//     radial-gradient(
-//       circle at 80% 15%,
-//       rgba(34, 197, 94, 0.12),
-//       transparent 32%
-//     ),
-//     linear-gradient(
-//       145deg,
-//       #111b19,
-//       #0a1215 60%,
-//       #081014
-//     );
-
-//   border: 1px solid rgba(34, 197, 94, 0.17);
-//   border-radius: 26px;
-
-//   box-shadow:
-//     0 30px 80px rgba(0, 0, 0, 0.38),
-//     inset 0 1px 0 rgba(255, 255, 255, 0.035);
-// }
-
-// .score-hero::after {
-//   content: "";
-
-//   position: absolute;
-//   width: 320px;
-//   height: 320px;
-
-//   right: -150px;
-//   bottom: -190px;
-
-//   border-radius: 50%;
-
-//   border: 1px solid rgba(34, 197, 94, 0.1);
-
-//   box-shadow:
-//     0 0 0 30px rgba(34, 197, 94, 0.018),
-//     0 0 0 60px rgba(34, 197, 94, 0.012);
-
-//   pointer-events: none;
-// }
-
-// .score-hero-top {
-//   position: relative;
-//   z-index: 1;
-
-//   display: flex;
-//   justify-content: space-between;
-//   align-items: flex-start;
-//   gap: 25px;
-// }
-
-// .score-hero-top .eyebrow {
-//   color: #86efac;
-// }
-
-// .score-hero h2 {
-//   margin: 8px 0 0;
-
-//   font-size: clamp(58px, 8vw, 92px);
-
-//   line-height: 0.92;
-
-//   letter-spacing: -0.075em;
-//   font-weight: 900;
-
-//   font-variant-numeric: tabular-nums;
-
-//   text-shadow:
-//     0 8px 30px rgba(0, 0, 0, 0.25);
-// }
-
-// .score-hero h2 span {
-//   margin: 0 6px;
-
-//   color: rgba(255, 255, 255, 0.25);
-//   font-weight: 500;
-// }
-
-// .score-hero-top p {
-//   margin: 13px 0 0;
-
-//   color: #9ca3af;
-
-//   font-size: 13px;
-//   font-weight: 700;
-// }
-
-// .target-box {
-//   min-width: 135px;
-
-//   padding: 16px 18px;
-
-//   text-align: right;
-
-//   background: rgba(255, 255, 255, 0.045);
-
-//   border: 1px solid rgba(255, 255, 255, 0.09);
-//   border-radius: 16px;
-// }
-
-// .target-box span {
-//   display: block;
-
-//   color: #7c8797;
-
-//   font-size: 9px;
-//   font-weight: 900;
-//   letter-spacing: 0.17em;
-// }
-
-// .target-box strong {
-//   display: block;
-
-//   margin-top: 5px;
-
-//   color: #f8fafc;
-
-//   font-size: 27px;
-//   line-height: 1;
-
-//   font-variant-numeric: tabular-nums;
-// }
-
-// .score-meta {
-//   position: relative;
-//   z-index: 2;
-
-//   display: flex;
-//   flex-wrap: wrap;
-//   gap: 10px;
-
-//   margin-top: 30px;
-// }
-
-// .score-meta div {
-//   min-height: 36px;
-
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 8px;
-
-//   padding: 0 12px;
-
-//   color: #aeb9c7;
-
-//   background: rgba(255, 255, 255, 0.04);
-
-//   border: 1px solid rgba(255, 255, 255, 0.07);
-//   border-radius: 10px;
-
-//   font-size: 11px;
-//   font-weight: 700;
-// }
-
-// .score-meta svg {
-//   color: #67e8f9;
-// }
-
-// /* =========================================================
-//    LAST ACTION
-// ========================================================= */
-
-// .last-action {
-//   margin-top: 15px;
-//   padding: 13px 16px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 10px;
-
-//   color: #bbf7d0;
-
-//   background:
-//     linear-gradient(
-//       90deg,
-//       rgba(34, 197, 94, 0.11),
-//       rgba(34, 197, 94, 0.025)
-//     );
-
-//   border: 1px solid rgba(34, 197, 94, 0.12);
-//   border-radius: 13px;
-
-//   font-size: 12px;
-//   font-weight: 700;
-// }
-
-// .last-action svg {
-//   color: #4ade80;
-// }
-
-// /* =========================================================
-//    NEW BOWLER
-// ========================================================= */
-
-// .new-bowler-card {
-//   margin-top: 18px;
-//   padding: 20px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 17px;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(56, 189, 248, 0.075),
-//       rgba(14, 23, 38, 0.92)
-//     );
-
-//   border: 1px solid rgba(56, 189, 248, 0.13);
-//   border-radius: 18px;
-
-//   box-shadow: 0 18px 45px rgba(0, 0, 0, 0.2);
-// }
-
-// .new-bowler-icon {
-//   width: 50px;
-//   height: 50px;
-
-//   flex: 0 0 50px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #7dd3fc;
-
-//   background: rgba(56, 189, 248, 0.09);
-
-//   border: 1px solid rgba(56, 189, 248, 0.14);
-//   border-radius: 14px;
-// }
-
-// .new-bowler-text {
-//   flex: 1;
-// }
-
-// .new-bowler-text h3 {
-//   margin: 4px 0;
-
-//   font-size: 17px;
-// }
-
-// .new-bowler-text p {
-//   margin: 0;
-
-//   color: var(--sb-muted);
-//   font-size: 12px;
-// }
-
-// .new-bowler-form {
-//   display: flex;
-//   gap: 9px;
-// }
-
-// .new-bowler-form input,
-// .new-bowler-form select {
-//   width: 220px;
-// }
-
-// /* =========================================================
-//    INPUTS
-// ========================================================= */
-
-// .scoreboard-page input,
-// .scoreboard-page select {
-//   box-sizing: border-box;
-
-//   color: #f8fafc;
-
-//   background:
-//     rgba(255, 255, 255, 0.045);
-
-//   border: 1px solid rgba(255, 255, 255, 0.1);
-
-//   outline: none;
-
-//   font-family: inherit;
-
-//   transition:
-//     border-color 0.2s ease,
-//     box-shadow 0.2s ease,
-//     background 0.2s ease;
-// }
-
-// .scoreboard-page input:focus,
-// .scoreboard-page select:focus {
-//   border-color: rgba(56, 189, 248, 0.45);
-
-//   background: rgba(255, 255, 255, 0.065);
-
-//   box-shadow:
-//     0 0 0 4px rgba(56, 189, 248, 0.07);
-// }
-
-// .scoreboard-page input::placeholder {
-//   color: #667386;
-// }
-
-// /* =========================================================
-//    PLAYERS
-// ========================================================= */
-
-// .players-grid {
-//   margin-top: 18px;
-
-//   display: grid;
-//   grid-template-columns:
-//     minmax(0, 1fr)
-//     minmax(0, 1fr)
-//     minmax(0, 1fr);
-
-//   gap: 15px;
-// }
-
-// .player-card {
-//   position: relative;
-//   overflow: hidden;
-
-//   min-height: 205px;
-
-//   padding: 20px;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(17, 24, 36, 0.94),
-//       rgba(9, 14, 22, 0.94)
-//     );
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: 19px;
-
-//   box-shadow:
-//     0 18px 45px rgba(0, 0, 0, 0.22);
-
-//   transition:
-//     transform 0.2s ease,
-//     border-color 0.2s ease;
-// }
-
-// .player-card:hover {
-//   transform: translateY(-2px);
-//   border-color: rgba(255, 255, 255, 0.13);
-// }
-
-// .striker-card {
-//   border-color: rgba(34, 197, 94, 0.18);
-
-//   background:
-//     radial-gradient(
-//       circle at 100% 0%,
-//       rgba(34, 197, 94, 0.1),
-//       transparent 38%
-//     ),
-//     linear-gradient(
-//       145deg,
-//       rgba(17, 28, 23, 0.95),
-//       rgba(9, 15, 19, 0.95)
-//     );
-// }
-
-// .bowler-card {
-//   background:
-//     radial-gradient(
-//       circle at 100% 0%,
-//       rgba(56, 189, 248, 0.07),
-//       transparent 40%
-//     ),
-//     linear-gradient(
-//       145deg,
-//       rgba(17, 24, 36, 0.94),
-//       rgba(9, 14, 22, 0.94)
-//     );
-// }
-
-// .player-card-header {
-//   display: flex;
-//   align-items: center;
-//   justify-content: space-between;
-// }
-
-// .player-role {
-//   color: #718096;
-
-//   font-size: 9px;
-//   font-weight: 900;
-//   letter-spacing: 0.17em;
-// }
-
-// .batting-dot {
-//   width: 8px;
-//   height: 8px;
-
-//   border-radius: 50%;
-
-//   background: var(--sb-green);
-
-//   box-shadow:
-//     0 0 0 5px rgba(34, 197, 94, 0.07),
-//     0 0 14px rgba(34, 197, 94, 0.6);
-// }
-
-// .player-name {
-//   display: flex;
-//   align-items: center;
-//   gap: 9px;
-
-//   margin-top: 20px;
-// }
-
-// .player-name svg {
-//   flex: 0 0 auto;
-//   color: #7dd3fc;
-// }
-
-// .player-name input,
-// .player-name select {
-//   min-width: 0;
-//   width: 100%;
-
-//   height: 39px;
-
-//   padding: 0 11px;
-
-//   border-radius: 10px;
-
-//   font-size: 13px;
-//   font-weight: 700;
-// }
-
-// .player-stat {
-//   display: flex;
-//   align-items: baseline;
-//   gap: 7px;
-
-//   margin-top: 19px;
-// }
-
-// .player-stat strong {
-//   font-size: 35px;
-//   line-height: 1;
-
-//   letter-spacing: -0.05em;
-//   font-variant-numeric: tabular-nums;
-// }
-
-// .player-stat span {
-//   color: #7f8a9a;
-
-//   font-size: 12px;
-//   font-weight: 700;
-// }
-
-// .player-mini-stats {
-//   display: flex;
-//   gap: 8px;
-
-//   margin-top: 17px;
-// }
-
-// .player-mini-stats span {
-//   padding: 7px 10px;
-
-//   color: #8f9aaa;
-
-//   background: rgba(255, 255, 255, 0.035);
-
-//   border: 1px solid rgba(255, 255, 255, 0.06);
-//   border-radius: 8px;
-
-//   font-size: 10px;
-//   font-weight: 700;
-// }
-
-// .player-mini-stats strong {
-//   margin-left: 4px;
-//   color: #f8fafc;
-// }
-
-// .bowler-stat-line {
-//   margin-top: 25px;
-
-//   display: flex;
-//   align-items: baseline;
-//   gap: 7px;
-
-//   flex-wrap: wrap;
-// }
-
-// .bowler-stat-line strong {
-//   color: #f8fafc;
-
-//   font-size: 32px;
-//   line-height: 1;
-
-//   font-variant-numeric: tabular-nums;
-// }
-
-// .bowler-stat-line span {
-//   color: #7e8999;
-
-//   margin-right: 10px;
-
-//   font-size: 11px;
-//   font-weight: 700;
-// }
-
-// /* =========================================================
-//    CURRENT OVER
-// ========================================================= */
-
-// .current-over-card {
-//   margin-top: 18px;
-//   padding: 22px;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(17, 24, 36, 0.96),
-//       rgba(9, 14, 22, 0.96)
-//     );
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: 20px;
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .current-over-header {
-//   display: flex;
-//   justify-content: space-between;
-//   align-items: center;
-// }
-
-// .current-over-header h3 {
-//   margin: 5px 0 0;
-
-//   font-size: 18px;
-//   letter-spacing: -0.025em;
-// }
-
-// .over-number {
-//   padding: 8px 11px;
-
-//   color: #c4b5fd;
-
-//   background: var(--sb-purple-soft);
-
-//   border: 1px solid rgba(167, 139, 250, 0.15);
-//   border-radius: 9px;
-
-//   font-size: 10px;
-//   font-weight: 900;
-//   letter-spacing: 0.06em;
-// }
-
-// .current-over-balls {
-//   min-height: 72px;
-
-//   margin-top: 20px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 10px;
-
-//   overflow-x: auto;
-//   padding-bottom: 4px;
-// }
-
-// .current-over-balls::-webkit-scrollbar {
-//   height: 4px;
-// }
-
-// .current-over-balls::-webkit-scrollbar-thumb {
-//   background: rgba(255, 255, 255, 0.12);
-//   border-radius: 99px;
-// }
-
-// .empty-over {
-//   width: 100%;
-
-//   display: grid;
-//   place-items: center;
-
-//   min-height: 62px;
-
-//   color: #677386;
-
-//   background: rgba(255, 255, 255, 0.025);
-
-//   border: 1px dashed rgba(255, 255, 255, 0.09);
-//   border-radius: 13px;
-
-//   font-size: 11px;
-//   font-weight: 700;
-// }
-
-// .ball-result {
-//   position: relative;
-
-//   width: 54px;
-//   height: 54px;
-
-//   flex: 0 0 54px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #d9e2ed;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(255, 255, 255, 0.07),
-//       rgba(255, 255, 255, 0.025)
-//     );
-
-//   border: 1px solid rgba(255, 255, 255, 0.1);
-//   border-radius: 50%;
-
-//   font-size: 12px;
-
-//   box-shadow:
-//     0 7px 18px rgba(0, 0, 0, 0.2);
-// }
-
-// .ball-result strong {
-//   font-weight: 900;
-//   white-space: nowrap;
-// }
-
-// .ball-extra {
-//   color: #fde68a;
-
-//   background:
-//     radial-gradient(
-//       circle,
-//       rgba(250, 204, 21, 0.13),
-//       rgba(250, 204, 21, 0.025)
-//     );
-
-//   border-color: rgba(250, 204, 21, 0.23);
-// }
-
-// .ball-wicket {
-//   color: #fecaca;
-
-//   background:
-//     radial-gradient(
-//       circle,
-//       rgba(239, 68, 68, 0.17),
-//       rgba(127, 29, 29, 0.035)
-//     );
-
-//   border-color: rgba(239, 68, 68, 0.3);
-
-//   box-shadow:
-//     0 8px 24px rgba(239, 68, 68, 0.12);
-// }
-
-// .ball-wicket-mark {
-//   position: absolute;
-
-//   right: -2px;
-//   top: -3px;
-
-//   width: 17px;
-//   height: 17px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: white;
-
-//   background: #dc2626;
-
-//   border: 2px solid #0d131c;
-//   border-radius: 50%;
-
-//   font-size: 7px;
-//   font-weight: 900;
-// }
-
-// .over-legend {
-//   display: flex;
-//   flex-wrap: wrap;
-//   gap: 17px;
-
-//   margin-top: 16px;
-// }
-
-// .over-legend span {
-//   display: inline-flex;
-//   align-items: center;
-//   gap: 6px;
-
-//   color: #768294;
-
-//   font-size: 9px;
-//   font-weight: 800;
-//   text-transform: uppercase;
-//   letter-spacing: 0.08em;
-// }
-
-// .legend-dot {
-//   width: 6px;
-//   height: 6px;
-
-//   display: inline-block;
-
-//   border-radius: 50%;
-// }
-
-// .legend-dot.legal {
-//   background: #64748b;
-// }
-
-// .legend-dot.extra {
-//   background: #facc15;
-// }
-
-// .legend-dot.wicket {
-//   background: #ef4444;
-// }
-
-// /* =========================================================
-//    SCORING CARD
-// ========================================================= */
-
-// .scoring-card {
-//   margin-top: 18px;
-//   padding: 25px;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(18, 26, 38, 0.97),
-//       rgba(9, 14, 22, 0.97)
-//     );
-
-//   border: 1px solid rgba(56, 189, 248, 0.1);
-//   border-radius: 22px;
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .scoring-header {
-//   display: flex;
-//   align-items: center;
-//   justify-content: space-between;
-//   gap: 15px;
-// }
-
-// .scoring-header h3 {
-//   margin: 5px 0 0;
-
-//   font-size: 19px;
-//   letter-spacing: -0.025em;
-// }
-
-// .selected-run {
-//   padding: 8px 12px;
-
-//   color: #94a3b8;
-
-//   background: rgba(255, 255, 255, 0.045);
-
-//   border: 1px solid rgba(255, 255, 255, 0.08);
-//   border-radius: 10px;
-
-//   font-size: 10px;
-//   font-weight: 800;
-// }
-
-// .selected-run strong {
-//   margin-left: 5px;
-
-//   color: #f8fafc;
-
-//   font-size: 15px;
-// }
-
-// /* =========================================================
-//    RUN BUTTONS
-// ========================================================= */
-
-// .run-buttons {
-//   display: grid;
-
-//   grid-template-columns:
-//     repeat(6, minmax(0, 1fr));
-
-//   gap: 10px;
-
-//   margin-top: 23px;
-// }
-
-// .run-button {
-//   height: 64px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #f8fafc;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(255, 255, 255, 0.075),
-//       rgba(255, 255, 255, 0.025)
-//     );
-
-//   border: 1px solid rgba(255, 255, 255, 0.1);
-//   border-radius: 14px;
-
-//   font-family: inherit;
-
-//   font-size: 20px;
-//   font-weight: 900;
-
-//   cursor: pointer;
-
-//   box-shadow:
-//     0 8px 20px rgba(0, 0, 0, 0.17);
-
-//   transition:
-//     transform 0.16s ease,
-//     background 0.16s ease,
-//     border-color 0.16s ease,
-//     box-shadow 0.16s ease;
-// }
-
-// .run-button:hover {
-//   transform: translateY(-3px);
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(255, 255, 255, 0.12),
-//       rgba(255, 255, 255, 0.045)
-//     );
-
-//   border-color: rgba(255, 255, 255, 0.17);
-
-//   box-shadow:
-//     0 13px 28px rgba(0, 0, 0, 0.25);
-// }
-
-// .run-button:active {
-//   transform: translateY(1px) scale(0.98);
-// }
-
-// .run-button.dot {
-//   color: #94a3b8;
-// }
-
-// .run-button.four {
-//   color: #67e8f9;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(34, 211, 238, 0.11),
-//       rgba(34, 211, 238, 0.025)
-//     );
-
-//   border-color: rgba(34, 211, 238, 0.18);
-// }
-
-// .run-button.six {
-//   color: #c4b5fd;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(167, 139, 250, 0.13),
-//       rgba(167, 139, 250, 0.025)
-//     );
-
-//   border-color: rgba(167, 139, 250, 0.2);
-// }
-
-// /* =========================================================
-//    SPECIAL BUTTONS
-// ========================================================= */
-
-// .special-buttons {
-//   display: grid;
-
-//   grid-template-columns:
-//     repeat(3, minmax(0, 1fr));
-
-//   gap: 10px;
-
-//   margin-top: 12px;
-// }
-
-// .special-button {
-//   min-height: 53px;
-
-//   display: inline-flex;
-//   align-items: center;
-//   justify-content: center;
-
-//   border-radius: 13px;
-
-//   font-family: inherit;
-
-//   font-size: 11px;
-//   font-weight: 900;
-//   letter-spacing: 0.08em;
-
-//   cursor: pointer;
-
-//   transition:
-//     transform 0.18s ease,
-//     box-shadow 0.18s ease;
-// }
-
-// .special-button:hover {
-//   transform: translateY(-2px);
-// }
-
-// .special-button.wide {
-//   color: #fde68a;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(250, 204, 21, 0.13),
-//       rgba(250, 204, 21, 0.035)
-//     );
-
-//   border: 1px solid rgba(250, 204, 21, 0.18);
-// }
-
-// .special-button.no-ball {
-//   color: #93c5fd;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(59, 130, 246, 0.13),
-//       rgba(59, 130, 246, 0.035)
-//     );
-
-//   border: 1px solid rgba(59, 130, 246, 0.18);
-// }
-
-// .special-button.wicket {
-//   color: #fecaca;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       rgba(239, 68, 68, 0.16),
-//       rgba(127, 29, 29, 0.05)
-//     );
-
-//   border: 1px solid rgba(239, 68, 68, 0.2);
-
-//   box-shadow:
-//     0 8px 24px rgba(239, 68, 68, 0.08);
-// }
-
-// /* =========================================================
-//    MANUAL EXCEPTION
-// ========================================================= */
-
-// .manual-exception-wrapper {
-//   margin-top: 20px;
-
-//   border: 1px solid rgba(167, 139, 250, 0.12);
-//   border-radius: 16px;
-
-//   background:
-//     rgba(167, 139, 250, 0.025);
-
-//   overflow: hidden;
-// }
-
-// .manual-exception-toggle {
-//   width: 100%;
-//   min-height: 55px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 10px;
-
-//   padding: 0 16px;
-
-//   color: #c4b5fd;
-
-//   background: transparent;
-
-//   border: 0;
-
-//   font-family: inherit;
-
-//   font-size: 12px;
-//   font-weight: 800;
-
-//   text-align: left;
-
-//   cursor: pointer;
-// }
-
-// .manual-exception-toggle svg:first-child {
-//   color: #a78bfa;
-// }
-
-// .manual-exception-toggle svg:last-child {
-//   margin-left: auto;
-
-//   transition: transform 0.25s ease;
-// }
-
-// .manual-exception-toggle .rotate {
-//   transform: rotate(180deg);
-// }
-
-// .manual-exception-toggle:hover {
-//   background: rgba(167, 139, 250, 0.045);
-// }
-
-// .manual-exception-panel {
-//   padding: 22px;
-
-//   border-top: 1px solid rgba(167, 139, 250, 0.1);
-
-//   background:
-//     linear-gradient(
-//       180deg,
-//       rgba(15, 19, 29, 0.9),
-//       rgba(10, 14, 21, 0.96)
-//     );
-// }
-
-// .exception-header h4 {
-//   margin: 6px 0 5px;
-
-//   font-size: 18px;
-//   letter-spacing: -0.025em;
-// }
-
-// .exception-header p {
-//   margin: 0;
-
-//   color: var(--sb-muted);
-
-//   font-size: 12px;
-// }
-
-// .exception-section {
-//   margin-top: 22px;
-// }
-
-// .exception-section > label {
-//   display: block;
-
-//   margin-bottom: 10px;
-
-//   color: #738093;
-
-//   font-size: 9px;
-//   font-weight: 900;
-//   letter-spacing: 0.15em;
-// }
-
-// .exception-quick-grid {
-//   display: grid;
-
-//   grid-template-columns:
-//     repeat(5, minmax(0, 1fr));
-
-//   gap: 9px;
-// }
-
-// .quick-exception {
-//   min-height: 46px;
-
-//   color: #d8e1ed;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(255, 255, 255, 0.06),
-//       rgba(255, 255, 255, 0.025)
-//     );
-
-//   border: 1px solid rgba(255, 255, 255, 0.09);
-//   border-radius: 11px;
-
-//   font-family: inherit;
-
-//   font-size: 11px;
-//   font-weight: 900;
-
-//   cursor: pointer;
-
-//   transition:
-//     transform 0.16s ease,
-//     border-color 0.16s ease,
-//     background 0.16s ease;
-// }
-
-// .quick-exception:hover {
-//   transform: translateY(-2px);
-
-//   background: rgba(255, 255, 255, 0.08);
-//   border-color: rgba(255, 255, 255, 0.15);
-// }
-
-// .quick-exception.danger {
-//   color: #fecaca;
-
-//   background:
-//     rgba(239, 68, 68, 0.075);
-
-//   border-color:
-//     rgba(239, 68, 68, 0.16);
-// }
-
-// .quick-exception.runout {
-//   color: #fde68a;
-
-//   background:
-//     rgba(250, 204, 21, 0.055);
-
-//   border-color:
-//     rgba(250, 204, 21, 0.13);
-// }
-
-// /* =========================================================
-//    EXCEPTION FORM
-// ========================================================= */
-
-// .exception-input-grid {
-//   display: grid;
-
-//   grid-template-columns:
-//     1fr 1fr;
-
-//   gap: 12px;
-// }
-
-// .exception-field {
-//   display: flex;
-//   flex-direction: column;
-//   gap: 7px;
-
-//   margin-top: 13px;
-// }
-
-// .exception-input-grid .exception-field {
-//   margin-top: 0;
-// }
-
-// .exception-field > span {
-//   color: #8792a3;
-
-//   font-size: 10px;
-//   font-weight: 800;
-// }
-
-// .exception-field input,
-// .exception-field select {
-//   width: 100%;
-//   min-height: 44px;
-
-//   padding: 0 12px;
-
-//   border-radius: 10px;
-
-//   font-size: 12px;
-//   font-weight: 700;
-// }
-
-// .exception-field select {
-//   appearance: auto;
-// }
-
-// .exception-checkbox {
-//   margin-top: 15px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 9px;
-
-//   color: #aeb8c6;
-
-//   font-size: 11px;
-//   font-weight: 700;
-
-//   cursor: pointer;
-// }
-
-// .exception-checkbox input {
-//   width: 16px;
-//   height: 16px;
-
-//   accent-color: #22c55e;
-
-//   cursor: pointer;
-// }
-
-// .wicket-type-field {
-//   max-width: 50%;
-// }
-
-// .exception-preview {
-//   margin-top: 20px;
-//   padding: 15px;
-
-//   display: grid;
-
-//   grid-template-columns:
-//     1.4fr
-//     repeat(3, 1fr);
-
-//   gap: 8px;
-
-//   background:
-//     rgba(255, 255, 255, 0.03);
-
-//   border: 1px solid rgba(255, 255, 255, 0.07);
-//   border-radius: 13px;
-// }
-
-// .exception-preview > div {
-//   min-width: 0;
-
-//   padding: 10px;
-
-//   background: rgba(255, 255, 255, 0.025);
-
-//   border-radius: 9px;
-// }
-
-// .exception-preview span {
-//   display: block;
-
-//   color: #687487;
-
-//   font-size: 8px;
-//   font-weight: 900;
-//   letter-spacing: 0.1em;
-// }
-
-// .exception-preview strong {
-//   display: block;
-
-//   margin-top: 5px;
-
-//   color: #f8fafc;
-
-//   font-size: 14px;
-//   font-weight: 900;
-
-//   overflow: hidden;
-//   text-overflow: ellipsis;
-//   white-space: nowrap;
-// }
-
-// .record-exception-button {
-//   width: 100%;
-//   min-height: 48px;
-
-//   margin-top: 12px;
-
-//   color: #fff;
-
-//   background:
-//     linear-gradient(
-//       135deg,
-//       #7c3aed,
-//       #5b21b6
-//     );
-
-//   border-radius: 11px;
-
-//   box-shadow:
-//     0 10px 28px rgba(124, 58, 237, 0.16);
-// }
-
-// .record-exception-button:hover {
-//   transform: translateY(-2px);
-
-//   box-shadow:
-//     0 15px 34px rgba(124, 58, 237, 0.24);
-// }
-
-// /* =========================================================
-//    HISTORY
-// ========================================================= */
-
-// .history-card {
-//   margin-top: 18px;
-//   padding: 22px;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(17, 24, 36, 0.95),
-//       rgba(9, 14, 22, 0.95)
-//     );
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: 20px;
-
-//   box-shadow: var(--sb-shadow);
-// }
-
-// .history-header {
-//   display: flex;
-//   align-items: center;
-//   justify-content: space-between;
-// }
-
-// .history-header h3 {
-//   margin: 5px 0 0;
-
-//   font-size: 18px;
-// }
-
-// .history-header > svg {
-//   color: #64748b;
-// }
-
-// .empty-history {
-//   margin-top: 18px;
-//   padding: 25px;
-
-//   text-align: center;
-
-//   color: #677386;
-
-//   background: rgba(255, 255, 255, 0.025);
-
-//   border: 1px dashed rgba(255, 255, 255, 0.08);
-//   border-radius: 12px;
-
-//   font-size: 11px;
-//   font-weight: 700;
-// }
-
-// .history-list {
-//   margin-top: 17px;
-
-//   display: flex;
-//   flex-direction: column;
-
-//   gap: 7px;
-// }
-
-// .history-row {
-//   min-height: 54px;
-
-//   display: flex;
-//   align-items: center;
-//   gap: 13px;
-
-//   padding: 7px 10px;
-
-//   background:
-//     rgba(255, 255, 255, 0.028);
-
-//   border: 1px solid rgba(255, 255, 255, 0.05);
-//   border-radius: 11px;
-// }
-
-// .history-row:hover {
-//   background: rgba(255, 255, 255, 0.045);
-// }
-
-// .history-ball {
-//   width: 39px;
-//   height: 39px;
-
-//   flex: 0 0 39px;
-
-//   display: grid;
-//   place-items: center;
-
-//   color: #f8fafc;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(56, 189, 248, 0.12),
-//       rgba(56, 189, 248, 0.025)
-//     );
-
-//   border: 1px solid rgba(56, 189, 248, 0.12);
-//   border-radius: 10px;
-
-//   font-size: 10px;
-//   font-weight: 900;
-// }
-
-// .history-info {
-//   min-width: 0;
-
-//   flex: 1;
-
-//   display: flex;
-//   flex-direction: column;
-//   gap: 3px;
-// }
-
-// .history-info strong {
-//   color: #dbe4ee;
-
-//   font-size: 12px;
-
-//   overflow: hidden;
-//   text-overflow: ellipsis;
-//   white-space: nowrap;
-// }
-
-// .history-info span {
-//   color: #657183;
-
-//   font-size: 9px;
-//   font-weight: 700;
-// }
-
-// .history-runs {
-//   color: #86efac;
-
-//   font-size: 12px;
-//   font-weight: 900;
-// }
-
-// .undo-button {
-//   width: 100%;
-//   min-height: 43px;
-
-//   margin-top: 13px;
-
-//   color: #fbbf24;
-
-//   background:
-//     rgba(245, 158, 11, 0.07);
-
-//   border: 1px solid rgba(245, 158, 11, 0.13);
-//   border-radius: 10px;
-// }
-
-// .undo-button:hover {
-//   transform: translateY(-1px);
-
-//   background:
-//     rgba(245, 158, 11, 0.11);
-// }
-
-// /* =========================================================
-//    MATCH CONTROLS
-// ========================================================= */
-
-// .match-controls-card {
-//   margin-top: 18px;
-//   padding: 17px;
-
-//   display: flex;
-//   justify-content: flex-end;
-//   gap: 10px;
-
-//   background:
-//     rgba(11, 16, 24, 0.9);
-
-//   border: 1px solid var(--sb-border);
-//   border-radius: 18px;
-
-//   box-shadow:
-//     0 18px 45px rgba(0, 0, 0, 0.2);
-// }
-
-// /* =========================================================
-//    LOADING
-// ========================================================= */
-
-// .loading-overlay {
-//   position: fixed;
-//   inset: 0;
-
-//   z-index: 100;
-
-//   display: grid;
-//   place-items: center;
-
-//   padding: 20px;
-
-//   background:
-//     rgba(3, 6, 10, 0.66);
-
-//   backdrop-filter: blur(10px);
-//   -webkit-backdrop-filter: blur(10px);
-// }
-
-// .loading-card {
-//   min-width: 220px;
-
-//   padding: 25px;
-
-//   display: flex;
-//   flex-direction: column;
-//   align-items: center;
-
-//   gap: 8px;
-
-//   text-align: center;
-
-//   background:
-//     linear-gradient(
-//       145deg,
-//       rgba(20, 27, 39, 0.97),
-//       rgba(9, 14, 22, 0.98)
-//     );
-
-//   border: 1px solid rgba(255, 255, 255, 0.1);
-//   border-radius: 18px;
-
-//   box-shadow:
-//     0 30px 80px rgba(0, 0, 0, 0.5);
-// }
-
-// .loading-spinner {
-//   width: 38px;
-//   height: 38px;
-
-//   margin-bottom: 5px;
-
-//   border-radius: 50%;
-
-//   border:
-//     3px solid rgba(255, 255, 255, 0.09);
-
-//   border-top-color: #22c55e;
-
-//   animation:
-//     spin 0.8s linear infinite;
-// }
-
-// @keyframes spin {
-//   to {
-//     transform: rotate(360deg);
-//   }
-// }
-
-// .loading-card strong {
-//   color: #f8fafc;
-
-//   font-size: 13px;
-// }
-
-// .loading-card span {
-//   color: #697587;
-
-//   font-size: 10px;
-//   font-weight: 700;
-// }
-
-// /* =========================================================
-//    SCROLLBAR
-// ========================================================= */
-
-// .scoreboard-page::-webkit-scrollbar {
-//   width: 9px;
-// }
-
-// .scoreboard-page::-webkit-scrollbar-track {
-//   background: #06090e;
-// }
-
-// .scoreboard-page::-webkit-scrollbar-thumb {
-//   background:
-//     linear-gradient(
-//       #263242,
-//       #151e2b
-//     );
-
-//   border-radius: 20px;
-
-//   border: 2px solid #06090e;
-// }
-
-// .scoreboard-page::-webkit-scrollbar-thumb:hover {
-//   background: #344154;
-// }
-
-// /* =========================================================
-//    RESPONSIVE - TABLET
-// ========================================================= */
-
-// @media (max-width: 950px) {
-//   .scoreboard-content {
-//     width: min(100% - 28px, 760px);
-//   }
-
-//   .players-grid {
-//     grid-template-columns:
-//       repeat(2, minmax(0, 1fr));
-//   }
-
-//   .bowler-card {
-//     grid-column: span 2;
-//   }
-
-//   .exception-quick-grid {
-//     grid-template-columns:
-//       repeat(4, minmax(0, 1fr));
-//   }
-
-//   .run-buttons {
-//     grid-template-columns:
-//       repeat(3, minmax(0, 1fr));
-//   }
-// }
-
-// /* =========================================================
-//    RESPONSIVE - MOBILE
-// ========================================================= */
-
-// @media (max-width: 700px) {
-//   .scoreboard-header {
-//     position: relative;
-
-//     padding: 14px 16px;
-
-//     align-items: flex-start;
-//   }
-
-//   .header-left {
-//     gap: 12px;
-//   }
-
-//   .back-button {
-//     width: 42px;
-//     padding: 0;
-
-//     justify-content: center;
-
-//     font-size: 0;
-//   }
-
-//   .back-button svg {
-//     margin: 0;
-//   }
-
-//   .page-brand h1 {
-//     font-size: 17px;
-//   }
-
-//   .page-brand p {
-//     font-size: 8px;
-//   }
-
-//   .brand-icon {
-//     width: 40px;
-//     height: 40px;
-//   }
-
-//   .role-badge {
-//     padding: 0 9px;
-
-//     font-size: 9px;
-//   }
-
-//   .role-badge svg {
-//     display: none;
-//   }
-
-//   .scoreboard-content {
-//     width: calc(100% - 20px);
-//     margin-top: 16px;
-//   }
-
-//   .match-selector-card,
-//   .score-hero,
-//   .scoring-card,
-//   .current-over-card,
-//   .history-card {
-//     padding: 18px;
-//   }
-
-//   .section-heading {
-//     flex-direction: column;
-//   }
-
-//   .live-indicator {
-//     align-self: flex-start;
-//   }
-
-//   .score-hero-top {
-//     flex-direction: column;
-//   }
-
-//   .target-box {
-//     width: 100%;
-//     box-sizing: border-box;
-
-//     display: flex;
-//     justify-content: space-between;
-//     align-items: center;
-
-//     text-align: left;
-//   }
-
-//   .target-box strong {
-//     margin: 0;
-//   }
-
-//   .score-meta {
-//     gap: 7px;
-//   }
-
-//   .score-meta div {
-//     flex: 1;
-//     justify-content: center;
-//   }
-
-//   .start-match-card,
-//   .completed-match-card,
-//   .new-bowler-card {
-//     align-items: flex-start;
-//     flex-direction: column;
-//   }
-
-//   .start-match-content {
-//     width: 100%;
-//   }
-
-//   .primary-action-button,
-//   .secondary-action-button,
-//   .complete-button {
-//     width: 100%;
-//   }
-
-//   .new-bowler-form {
-//     width: 100%;
-//     flex-direction: column;
-//   }
-
-//   .new-bowler-form input,
-// .new-bowler-form select {
-//     width: 100%;
-//   }
-
-//   .new-bowler-form button {
-//     width: 100%;
-//     min-height: 44px;
-//   }
-
-//   .players-grid {
-//     grid-template-columns: 1fr;
-//   }
-
-//   .bowler-card {
-//     grid-column: auto;
-//   }
-
-//   .exception-quick-grid {
-//     grid-template-columns:
-//       repeat(2, minmax(0, 1fr));
-//   }
-
-//   .exception-input-grid {
-//     grid-template-columns: 1fr;
-//   }
-
-//   .wicket-type-field {
-//     max-width: 100%;
-//   }
-
-//   .exception-preview {
-//     grid-template-columns:
-//       1fr 1fr;
-//   }
-
-//   .exception-preview > div:first-child {
-//     grid-column: span 2;
-//   }
-
-//   .match-controls-card {
-//     flex-direction: column;
-//   }
-
-//   .match-controls-card button {
-//     width: 100%;
-//   }
-// }
-
-// /* =========================================================
-//    SMALL MOBILE
-// ========================================================= */
-
-// @media (max-width: 430px) {
-//   .page-brand p {
-//     display: none;
-//   }
-
-//   .score-hero h2 {
-//     font-size: 56px;
-//   }
-
-//   .score-meta {
-//     display: grid;
-
-//     grid-template-columns:
-//       1fr 1fr;
-//   }
-
-//   .score-meta div:last-child {
-//     grid-column: span 2;
-//   }
-
-//   .run-buttons {
-//     grid-template-columns:
-//       repeat(3, 1fr);
-
-//     gap: 8px;
-//   }
-
-//   .run-button {
-//     height: 58px;
-//   }
-
-//   .special-buttons {
-//     grid-template-columns: 1fr;
-//   }
-
-//   .exception-preview {
-//     grid-template-columns: 1fr;
-//   }
-
-//   .exception-preview > div:first-child {
-//     grid-column: auto;
-//   }
-
-//   .history-row {
-//     gap: 9px;
-//   }
-// }
-
-// /* =========================================================
-//    REDUCED MOTION
-// ========================================================= */
-
-// @media (prefers-reduced-motion: reduce) {
-//   *,
-//   *::before,
-//   *::after {
-//     animation-duration: 0.01ms !important;
-//     animation-iteration-count: 1 !important;
-//     transition-duration: 0.01ms !important;
-//     scroll-behavior: auto !important;
-//   }
-// }
-
-// @media (max-width: 700px) {
-//   .completed-result-banner {
-//     align-items: flex-start;
-//     flex-wrap: wrap;
-//   }
-
-//   .completed-result-content {
-//     min-width: calc(100% - 70px);
-//   }
-
-//   .completed-result-banner .secondary-action-button {
-//     width: 100%;
-//     justify-content: center;
-//   }
-
-//   .final-score-card {
-//     grid-template-columns: 1fr;
-//     gap: 16px;
-//   }
-
-//   .final-score-team:first-child,
-//   .final-score-team:last-child {
-//     text-align: center;
-//   }
-
-//   .final-score-vs {
-//     display: none;
-//   }
-// }
-
-// /* =========================================================
-//    MYVSCRIC — PREMIUM BROADCAST SKIN
-//    Visual-only overrides; existing scoring logic is unchanged.
-// ========================================================= */
-// .scoreboard-page {
-//   --sb-bg: #080d18;
-//   --sb-card: rgba(17, 27, 44, .88);
-//   --sb-card-2: rgba(22, 35, 54, .96);
-//   --sb-border: rgba(148, 163, 184, .16);
-//   --sb-text: #f8fafc;
-//   --sb-muted: #9aaac0;
-//   --sb-green: #b7f34a;
-//   --sb-green-2: #83d52a;
-//   --sb-green-soft: rgba(183, 243, 74, .12);
-//   background:
-//     radial-gradient(ellipse at 50% -12%, rgba(46, 90, 148, .28), transparent 48%),
-//     radial-gradient(ellipse at 0% 35%, rgba(183, 243, 74, .06), transparent 32%),
-//     linear-gradient(145deg, #070b13 0%, #0b1423 52%, #080d18 100%);
-//   color: var(--sb-text);
-//   letter-spacing: .01em;
-// }
-// .scoreboard-page::before { opacity: .13; background-size: 54px 54px; }
-
-// .scoreboard-header {
-//   background: rgba(7, 12, 22, .88);
-//   border-bottom-color: rgba(183, 243, 74, .16);
-//   box-shadow: 0 12px 40px rgba(0,0,0,.25);
-// }
-// .page-brand h1, .header-title, .scoreboard-header h1 {
-//   letter-spacing: -.045em;
-// }
-// .back-button, .scoreboard-header button {
-//   transition: transform .2s ease, border-color .2s ease, background .2s ease, box-shadow .2s ease;
-// }
-// .back-button:hover, .scoreboard-header button:hover {
-//   border-color: rgba(183, 243, 74, .48);
-//   box-shadow: 0 0 0 3px rgba(183, 243, 74, .07);
-//   transform: translateY(-1px);
-// }
-
-// .match-scorecard, .current-over-card, .full-scorecard,
-// .score-panel, .score-controls, .players-card, .match-controls-card,
-// .history-card, .exception-panel, .completed-result-banner,
-// .final-score-card, .score-hero, .innings-card {
-//   border: 1px solid rgba(148, 163, 184, .16);
-//   border-radius: 22px;
-//   background: linear-gradient(145deg, rgba(21, 33, 52, .96), rgba(11, 19, 32, .97));
-//   box-shadow: 0 18px 48px rgba(0, 0, 0, .24), inset 0 1px 0 rgba(255,255,255,.035);
-// }
-// .match-scorecard, .current-over-card, .full-scorecard {
-//   backdrop-filter: blur(14px);
-// }
-// .score-hero {
-//   position: relative;
-//   overflow: hidden;
-//   border-color: rgba(183, 243, 74, .25);
-//   background:
-//     radial-gradient(circle at 88% 12%, rgba(183, 243, 74, .13), transparent 30%),
-//     linear-gradient(120deg, #14263a 0%, #0d1929 56%, #101d2d 100%);
-// }
-// .score-hero::after {
-//   content: "";
-//   position: absolute;
-//   width: 220px;
-//   height: 220px;
-//   right: -95px;
-//   top: -115px;
-//   border: 1px solid rgba(183, 243, 74, .13);
-//   border-radius: 50%;
-//   box-shadow: 0 0 0 22px rgba(183, 243, 74, .025), 0 0 0 48px rgba(183, 243, 74, .02);
-//   pointer-events: none;
-// }
-// .score-hero h2 {
-//   color: #f8fafc;
-//   font-weight: 850;
-//   letter-spacing: -.065em;
-//   text-shadow: 0 5px 25px rgba(0,0,0,.22);
-// }
-// .score-hero .live-badge, .live-badge, .scorecard-status {
-//   border: 1px solid rgba(183, 243, 74, .28);
-//   background: rgba(183, 243, 74, .10);
-//   color: #d7ff8b;
-// }
-// .score-meta > div, .score-stat, .player-card, .batsman-card, .bowler-card {
-//   border-color: rgba(148, 163, 184, .14);
-//   background: rgba(5, 12, 23, .34);
-//   border-radius: 15px;
-// }
-// .score-meta strong, .score-stat strong { color: #f8fafc; }
-
-// button, .run-button, .special-button, .action-button,
-// .primary-action-button, .secondary-action-button {
-//   font-weight: 750;
-//   letter-spacing: .005em;
-//   transition: transform .16s ease, box-shadow .16s ease, filter .16s ease, border-color .16s ease;
-// }
-// button:hover, .run-button:hover, .special-button:hover,
-// .action-button:hover, .primary-action-button:hover, .secondary-action-button:hover {
-//   filter: brightness(1.08);
-// }
-// button:active, .run-button:active, .special-button:active,
-// .action-button:active, .primary-action-button:active, .secondary-action-button:active {
-//   transform: translateY(1px) scale(.99);
-// }
-// .run-button {
-//   border: 1px solid rgba(183, 243, 74, .22);
-//   background: linear-gradient(145deg, #23384a, #17283a);
-//   color: #f8fafc;
-//   box-shadow: inset 0 1px 0 rgba(255,255,255,.05);
-// }
-// .run-button:hover {
-//   border-color: rgba(183, 243, 74, .62);
-//   box-shadow: 0 8px 24px rgba(0,0,0,.2), 0 0 0 3px rgba(183,243,74,.06);
-// }
-// .primary-action-button, .start-match-button, .save-button {
-//   background: linear-gradient(135deg, #c7ff68, #8edb34);
-//   color: #14210a;
-//   border: 1px solid rgba(225, 255, 184, .65);
-//   box-shadow: 0 8px 24px rgba(142, 219, 52, .15);
-// }
-// .secondary-action-button {
-//   background: rgba(148, 163, 184, .08);
-//   border: 1px solid rgba(148, 163, 184, .2);
-//   color: #dce6f4;
-// }
-// input, select, textarea {
-//   background-color: #0b1524 !important;
-//   color: #edf4ff !important;
-//   border-color: rgba(148, 163, 184, .24) !important;
-//   border-radius: 12px !important;
-//   outline: none;
-// }
-// input:focus, select:focus, textarea:focus {
-//   border-color: rgba(183, 243, 74, .65) !important;
-//   box-shadow: 0 0 0 3px rgba(183, 243, 74, .09) !important;
-// }
-// .scorecard-title-row, .current-over-header {
-//   padding-bottom: 16px;
-//   border-bottom: 1px solid rgba(148, 163, 184, .13);
-// }
-// .scorecard-eyebrow, .eyebrow, .section-eyebrow {
-//   color: #b7f34a;
-//   letter-spacing: .16em;
-//   font-weight: 800;
-// }
-// .scorecard-table-heading, .scorecard-bowling-heading, .scorecard-fow-heading {
-//   color: #9eafc5;
-//   background: rgba(4, 10, 19, .38);
-//   border-radius: 10px;
-// }
-// .scorecard-batting-row, .scorecard-bowling-row, .scorecard-fow-row,
-// .scorecard-summary-row {
-//   border-bottom-color: rgba(148, 163, 184, .12);
-// }
-// .scorecard-batting-row:hover, .scorecard-bowling-row:hover, .scorecard-fow-row:hover {
-//   background: rgba(183, 243, 74, .035);
-// }
-// .scorecard-total-row {
-//   border: 1px solid rgba(183, 243, 74, .22);
-//   border-radius: 12px;
-//   background: rgba(183, 243, 74, .075);
-//   color: #e4ffba;
-// }
-// .batting-now { color: #b7f34a; }
-// .ball-result {
-//   border: 1px solid rgba(148, 163, 184, .18);
-//   background: linear-gradient(145deg, #223248, #152235);
-//   color: #e8f0fb;
-//   box-shadow: 0 5px 14px rgba(0,0,0,.16);
-// }
-// .ball-result.ball-extra {
-//   border-color: rgba(250, 204, 21, .55);
-//   background: rgba(250, 204, 21, .09);
-// }
-// .ball-result.ball-wicket {
-//   border-color: rgba(248, 113, 113, .65);
-//   background: rgba(239, 68, 68, .13);
-// }
-// .completed-result-banner {
-//   border-color: rgba(183, 243, 74, .24);
-//   background: linear-gradient(110deg, rgba(35, 56, 38, .8), rgba(15, 28, 34, .94));
-// }
-// .loading-overlay { backdrop-filter: blur(12px); }
-// .loading-card {
-//   border-color: rgba(183, 243, 74, .24);
-//   background: linear-gradient(145deg, #17263a, #0a1220);
-// }
-
-// @media (max-width: 700px) {
-//   .scoreboard-header { backdrop-filter: none; }
-//   .match-scorecard, .current-over-card, .full-scorecard,
-//   .score-panel, .score-controls, .players-card, .match-controls-card,
-//   .history-card, .exception-panel, .completed-result-banner,
-//   .final-score-card, .score-hero, .innings-card {
-//     border-radius: 17px;
-//   }
-// }
-// @media (prefers-reduced-motion: reduce) {
-//   .scoreboard-page *,
-//    .scoreboard-page *::before, .scoreboard-page *::after {
-//     transition: none !important;
-//     animation: none !important;
-//   }
-// }
-// `}
-//       </style>
-//     </div>
-//   );
-// }
-
-// // // import { useEffect, useMemo, useState } from "react";
-// // // import { useNavigate } from "react-router-dom";
-// // // import {
-// // //   ArrowLeft,
-// // //   ChevronDown,
-// // //   CircleDot,
-// // //   Clock3,
-// // //   Flag,
-// // //   History,
-// // //   LogOut,
-// // //   Play,
-// // //   RotateCcw,
-// // //   Save,
-// // //   ShieldAlert,
-// // //   Trophy,
-// // //   User,
-// // //   Users,
-// // //   X,
-// // //   Zap,
-// // // } from "lucide-react";
-
-// // // import {
-// // //   inningsAPI,
-// // //   matchAPI,
-// // //   playerAPI,
-// // //   scoreAPI,
-// // //   tournamentAPI,
-// // // } from "../services/api";
-
-// // // import "./App.css";
-// // // /* =========================================================
-// // //    HELPERS
-// // // ========================================================= */
-
-// // // const getStoredRole = () => {
-// // //   try {
-// // //     const user = JSON.parse(localStorage.getItem("user") || "{}");
-
-// // //     return String(
-// // //       user?.role || user?.userRole || user?.authorities?.[0]?.authority || "",
-// // //     )
-// // //       .replace("ROLE_", "")
-// // //       .toUpperCase();
-// // //   } catch {
-// // //     return "";
-// // //   }
-// // // };
-
-// // // const canManageScores = () => {
-// // //   return ["ADMIN", "ORGANIZER", "SCORER"].includes(getStoredRole());
-// // // };
-
-// // // const emptyBatsman = {
-// // //   name: "",
-// // //   runs: 0,
-// // //   balls: 0,
-// // //   fours: 0,
-// // //   sixes: 0,
-// // // };
-
-// // // const emptyBowler = {
-// // //   name: "",
-// // //   runs: 0,
-// // //   wickets: 0,
-// // //   balls: 0,
-// // // };
-
-// // // const emptyScore = {
-// // //   teamName: "",
-// // //   runs: 0,
-// // //   wickets: 0,
-// // //   balls: 0,
-// // //   overs: "0.0",
-// // //   target: null,
-// // //   striker: { ...emptyBatsman },
-// // //   nonStriker: { ...emptyBatsman },
-// // //   bowler: { ...emptyBowler },
-// // // };
-
-// // // const normalizeResponse = (response) => {
-// // //   return response?.data ?? response ?? {};
-// // // };
-
-// // // const getMatchId = (match) => {
-// // //   return match?.id ?? match?.matchId;
-// // // };
-
-// // // const getTournamentId = (match) => {
-// // //   return (
-// // //     match?.tournamentId ??
-// // //     match?.tournamentID ??
-// // //     match?.tournament?.id ??
-// // //     match?.tournament?.tournamentId
-// // //   );
-// // // };
-
-// // // const getMatchStatus = (match) => {
-// // //   return String(match?.status || "").toUpperCase();
-// // // };
-
-// // // const getTournamentName = (tournament) => {
-// // //   return (
-// // //     tournament?.name ||
-// // //     tournament?.tournamentName ||
-// // //     tournament?.tournament_name ||
-// // //     tournament?.shortName ||
-// // //     "Unnamed tournament"
-// // //   );
-// // // };
-
-// // // const getTeamId = (match, side) => {
-// // //   const team =
-// // //     side === 1
-// // //       ? match?.team1 || match?.teamA || match?.homeTeam
-// // //       : match?.team2 || match?.teamB || match?.awayTeam;
-
-// // //   return (
-// // //     team?.id ||
-// // //     (side === 1
-// // //       ? match?.team1Id || match?.teamAId || match?.homeTeamId
-// // //       : match?.team2Id || match?.teamBId || match?.awayTeamId)
-// // //   );
-// // // };
-
-// // // const getTeamName = (match, side) => {
-// // //   if (!match) return "";
-
-// // //   if (side === 1) {
-// // //     return (
-// // //       match?.team1?.name ||
-// // //       match?.team1?.teamName ||
-// // //       match?.teamA?.name ||
-// // //       match?.teamA?.teamName ||
-// // //       match?.team1Name ||
-// // //       match?.teamAName ||
-// // //       match?.homeTeam?.name ||
-// // //       match?.homeTeam?.teamName ||
-// // //       match?.homeTeamName ||
-// // //       "Team 1"
-// // //     );
-// // //   }
-
-// // //   return (
-// // //     match?.team2?.name ||
-// // //     match?.team2?.teamName ||
-// // //     match?.teamB?.name ||
-// // //     match?.teamB?.teamName ||
-// // //     match?.team2Name ||
-// // //     match?.teamBName ||
-// // //     match?.awayTeam?.name ||
-// // //     match?.awayTeam?.teamName ||
-// // //     match?.awayTeamName ||
-// // //     "Team 2"
-// // //   );
-// // // };
-
-// // // const getMatchName = (match) => {
-// // //   const explicitName = match?.name || match?.matchName;
-
-// // //   if (explicitName) {
-// // //     return explicitName;
-// // //   }
-
-// // //   return `${getTeamName(match, 1)} vs ${getTeamName(match, 2)}`;
-// // // };
-
-// // // const getWinnerFromMatch = (match) => {
-// // //   if (match?.winner) return match.winner;
-
-// // //   const result = String(match?.result || "").trim();
-
-// // //   const winnerMatch = result.match(/^(.*?)\s+won by\s+/i);
-
-// // //   return winnerMatch?.[1]?.trim() || null;
-// // // };
-
-// // // const buildMatchUpdatePayload = (match, overrides = {}) => ({
-// // //   name: match?.name || getMatchName(match),
-// // //   tournamentId: getTournamentId(match) ? Number(getTournamentId(match)) : null,
-// // //   teamAId: getTeamId(match, 1) ? Number(getTeamId(match, 1)) : null,
-// // //   teamBId: getTeamId(match, 2) ? Number(getTeamId(match, 2)) : null,
-// // //   matchDate: match?.matchDate || null,
-// // //   time: match?.time || null,
-// // //   venue: match?.venue || null,
-// // //   matchType: match?.matchType || null,
-// // //   overs: match?.overs ?? null,
-// // //   status: overrides.status ?? match?.status ?? "SCHEDULED",
-// // //   team1Score: overrides.team1Score ?? match?.team1Score ?? null,
-// // //   team2Score: overrides.team2Score ?? match?.team2Score ?? null,
-// // //   result: overrides.result ?? match?.result ?? null,
-// // //   toss: match?.toss || null,
-// // // });
-
-// // // const normalizeMatch = (match) => ({
-// // //   ...match,
-// // //   tournamentId: getTournamentId(match),
-// // //   name: getMatchName(match),
-// // // });
-
-// // // const getBallCount = (overs) => {
-// // //   if (typeof overs === "number") {
-// // //     const whole = Math.floor(overs);
-// // //     const decimal = Math.round((overs - whole) * 10);
-
-// // //     return whole * 6 + decimal;
-// // //   }
-
-// // //   if (typeof overs === "string" && overs.includes(".")) {
-// // //     const [over, ball] = overs.split(".");
-// // //     return Number(over || 0) * 6 + Number(ball || 0);
-// // //   }
-
-// // //   return 0;
-// // // };
-
-// // // const formatOvers = (balls) => {
-// // //   const numericBalls = Number(balls || 0);
-
-// // //   return `${Math.floor(numericBalls / 6)}.${numericBalls % 6}`;
-// // // };
-
-// // // /* =========================================================
-// // //    COMPONENT
-// // // ========================================================= */
-
-// // // export default function Scoreboard() {
-// // //   const navigate = useNavigate();
-// // //   /* =========================================================
-// // //    FULL CRICKET SCORECARD
-// // // ========================================================= */
-
-// // //   const MatchScorecard = ({
-// // //     history = [],
-// // //     score,
-// // //     selectedMatch,
-// // //     strikerName,
-// // //     nonStrikerName,
-// // //   }) => {
-// // //     const number = (value) => {
-// // //       const n = Number(value);
-// // //       return Number.isFinite(n) ? n : 0;
-// // //     };
-
-// // //     const formatSR = (runs, balls) => {
-// // //       const r = number(runs);
-// // //       const b = number(balls);
-
-// // //       return b > 0 ? ((r / b) * 100).toFixed(2) : "0.00";
-// // //     };
-
-// // //     const formatEconomy = (runs, balls) => {
-// // //       const r = number(runs);
-// // //       const b = number(balls);
-
-// // //       return b > 0 ? (r / (b / 6)).toFixed(2) : "0.00";
-// // //     };
-
-// // //     const formatBowlerOvers = (balls) => {
-// // //       const b = number(balls);
-
-// // //       return `${Math.floor(b / 6)}.${b % 6}`;
-// // //     };
-
-// // //     const getWicketType = (ball) =>
-// // //       String(ball?.wicketType || ball?.dismissalType || "WICKET").toUpperCase();
-
-// // //     const getDismissalText = (ball) => {
-// // //       if (!ball?.wicket) return "not out";
-
-// // //       const type = getWicketType(ball);
-// // //       const bowler = ball?.bowler || "—";
-// // //       const description = String(ball?.description || "").trim();
-
-// // //       switch (type) {
-// // //         case "BOWLED":
-// // //           return `b ${bowler}`;
-
-// // //         case "CAUGHT":
-// // //           return description
-// // //             ? `c ${description} b ${bowler}`
-// // //             : `c — b ${bowler}`;
-
-// // //         case "STUMPED":
-// // //           return description
-// // //             ? `st ${description} b ${bowler}`
-// // //             : `st — b ${bowler}`;
-
-// // //         case "LBW":
-// // //           return `lbw b ${bowler}`;
-
-// // //         case "HIT_WICKET":
-// // //           return `hit wicket b ${bowler}`;
-
-// // //         case "RUN_OUT":
-// // //           return description ? `run out (${description})` : "run out";
-
-// // //         default:
-// // //           return description
-// // //             ? `${type.toLowerCase()} (${description})`
-// // //             : `b ${bowler}`;
-// // //       }
-// // //     };
-
-// // //     /* =======================================================
-// // //      BATTING
-// // //   ======================================================= */
-
-// // //     const battingRows = useMemo(() => {
-// // //       const map = new Map();
-
-// // //       history.forEach((ball) => {
-// // //         const batter = String(ball?.striker || "").trim();
-
-// // //         if (!batter) return;
-
-// // //         if (!map.has(batter)) {
-// // //           map.set(batter, {
-// // //             name: batter,
-// // //             runs: 0,
-// // //             balls: 0,
-// // //             fours: 0,
-// // //             sixes: 0,
-// // //             wicket: false,
-// // //             dismissal: "not out",
-// // //           });
-// // //         }
-
-// // //         const row = map.get(batter);
-
-// // //         const batsmanRuns = number(ball?.batsmanRuns);
-
-// // //         const legalBall = Boolean(ball?.legalBall);
-
-// // //         row.runs += batsmanRuns;
-
-// // //         if (legalBall) {
-// // //           row.balls += 1;
-// // //         }
-
-// // //         if (batsmanRuns === 4) {
-// // //           row.fours += 1;
-// // //         }
-
-// // //         if (batsmanRuns === 6) {
-// // //           row.sixes += 1;
-// // //         }
-
-// // //         if (ball?.wicket) {
-// // //           row.wicket = true;
-// // //           row.dismissal = getDismissalText(ball);
-// // //         }
-// // //       });
-
-// // //       [strikerName, nonStrikerName].forEach((name) => {
-// // //         const batter = String(name || "").trim();
-
-// // //         if (!batter) return;
-
-// // //         if (!map.has(batter)) {
-// // //           map.set(batter, {
-// // //             name: batter,
-// // //             runs: 0,
-// // //             balls: 0,
-// // //             fours: 0,
-// // //             sixes: 0,
-// // //             wicket: false,
-// // //             dismissal: "not out",
-// // //           });
-// // //         }
-// // //       });
-
-// // //       return Array.from(map.values());
-// // //     }, [history, strikerName, nonStrikerName]);
-
-// // //     /* =======================================================
-// // //      EXTRAS
-// // //   ======================================================= */
-
-// // //     const extras = useMemo(() => {
-// // //       let total = 0;
-// // //       let wides = 0;
-// // //       let noBalls = 0;
-// // //       let byes = 0;
-// // //       let legByes = 0;
-
-// // //       history.forEach((ball) => {
-// // //         const teamRuns = number(ball?.teamRuns);
-// // //         const batsmanRuns = number(ball?.batsmanRuns);
-
-// // //         const extraRuns = Math.max(0, teamRuns - batsmanRuns);
-
-// // //         const label = String(ball?.label || "").toUpperCase();
-
-// // //         total += extraRuns;
-
-// // //         if (label.startsWith("WD")) {
-// // //           wides += extraRuns;
-// // //         } else if (label.startsWith("NB")) {
-// // //           noBalls += Math.max(1, extraRuns);
-// // //         } else if (label.includes("BYE") || label.startsWith("B")) {
-// // //           byes += extraRuns;
-// // //         } else if (label.includes("LEG") || label.startsWith("LB")) {
-// // //           legByes += extraRuns;
-// // //         }
-// // //       });
-
-// // //       return {
-// // //         total,
-// // //         wides,
-// // //         noBalls,
-// // //         byes,
-// // //         legByes,
-// // //       };
-// // //     }, [history]);
-
-// // //     /* =======================================================
-// // //      BOWLING
-// // //   ======================================================= */
-
-// // //     const bowlingRows = useMemo(() => {
-// // //       const map = new Map();
-
-// // //       history.forEach((ball) => {
-// // //         const bowler = String(ball?.bowler || "").trim();
-
-// // //         if (!bowler) return;
-
-// // //         if (!map.has(bowler)) {
-// // //           map.set(bowler, {
-// // //             name: bowler,
-// // //             balls: 0,
-// // //             runs: 0,
-// // //             wickets: 0,
-// // //             noBalls: 0,
-// // //             wides: 0,
-// // //             maidens: 0,
-// // //           });
-// // //         }
-
-// // //         const row = map.get(bowler);
-
-// // //         const teamRuns = number(ball?.teamRuns);
-
-// // //         row.runs += teamRuns;
-
-// // //         if (ball?.legalBall) {
-// // //           row.balls += 1;
-// // //         }
-
-// // //         const label = String(ball?.label || "").toUpperCase();
-
-// // //         if (label.startsWith("WD")) {
-// // //           row.wides += Math.max(1, teamRuns);
-// // //         }
-
-// // //         if (label.startsWith("NB")) {
-// // //           row.noBalls += 1;
-// // //         }
-
-// // //         /*
-// // //          * Run out is not credited as a bowler wicket.
-// // //          */
-// // //         if (ball?.wicket && getWicketType(ball) !== "RUN_OUT") {
-// // //           row.wickets += 1;
-// // //         }
-// // //       });
-
-// // //       /*
-// // //        * Maiden calculation per completed six-ball over.
-// // //        */
-// // //       const overMap = new Map();
-
-// // //       history.forEach((ball) => {
-// // //         if (!ball?.legalBall) return;
-
-// // //         const bowler = String(ball?.bowler || "").trim();
-
-// // //         if (!bowler) return;
-
-// // //         const legalBefore = history
-// // //           .slice(0, history.indexOf(ball))
-// // //           .filter(
-// // //             (item) =>
-// // //               item?.legalBall && String(item?.bowler || "").trim() === bowler,
-// // //           ).length;
-
-// // //         const overNumber = Math.floor(legalBefore / 6);
-
-// // //         const key = `${bowler}-${overNumber}`;
-
-// // //         if (!overMap.has(key)) {
-// // //           overMap.set(key, {
-// // //             bowler,
-// // //             overNumber,
-// // //             balls: 0,
-// // //             runs: 0,
-// // //           });
-// // //         }
-
-// // //         const over = overMap.get(key);
-
-// // //         over.balls += 1;
-// // //         over.runs += number(ball?.teamRuns);
-// // //       });
-
-// // //       const rows = Array.from(map.values());
-
-// // //       rows.forEach((row) => {
-// // //         row.maidens = Array.from(overMap.values()).filter(
-// // //           (over) =>
-// // //             over.bowler === row.name && over.balls === 6 && over.runs === 0,
-// // //         ).length;
-// // //       });
-
-// // //       return rows.map((row) => ({
-// // //         ...row,
-// // //         overs: formatBowlerOvers(row.balls),
-// // //         economy: formatEconomy(row.runs, row.balls),
-// // //       }));
-// // //     }, [history]);
-
-// // //     /* =======================================================
-// // //      FALL OF WICKETS
-// // //   ======================================================= */
-
-// // //     const fallOfWickets = useMemo(() => {
-// // //       const result = [];
-
-// // //       let totalRuns = 0;
-// // //       let legalBalls = 0;
-// // //       let wicketNumber = 0;
-
-// // //       history.forEach((ball) => {
-// // //         totalRuns += number(ball?.teamRuns);
-
-// // //         if (ball?.legalBall) {
-// // //           legalBalls += 1;
-// // //         }
-
-// // //         if (ball?.wicket) {
-// // //           wicketNumber += 1;
-
-// // //           result.push({
-// // //             number: wicketNumber,
-// // //             batsman: ball?.striker || "Unknown",
-// // //             score: `${totalRuns}-${wicketNumber}`,
-// // //             over: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-// // //             bowler: ball?.bowler || "—",
-// // //             dismissal: getDismissalText(ball),
-// // //           });
-// // //         }
-// // //       });
-
-// // //       return result;
-// // //     }, [history]);
-
-// // //     /* =======================================================
-// // //      TEAM
-// // //   ======================================================= */
-
-// // //     const battingTeam =
-// // //       score?.teamName || getTeamName(selectedMatch, 1) || "Batting Team";
-
-// // //     return (
-// // //       <section className="full-scorecard">
-// // //         {/* HEADER */}
-
-// // //         <div className="scorecard-title-row">
-// // //           <div>
-// // //             <span className="scorecard-eyebrow">MATCH SCORECARD</span>
-
-// // //             <h3>{battingTeam}</h3>
-// // //           </div>
-
-// // //           <div className="scorecard-status">{score?.overs || "0.0"} OVERS</div>
-// // //         </div>
-
-// // //         {/* =================================================
-// // //           BATTING
-// // //       ================================================= */}
-
-// // //         <div className="scorecard-table-section">
-// // //           <div className="scorecard-table-heading">
-// // //             <span>Batter</span>
-
-// // //             <div className="scorecard-heading-stats">
-// // //               <span>R</span>
-// // //               <span>B</span>
-// // //               <span>4s</span>
-// // //               <span>6s</span>
-// // //               <span>SR</span>
-// // //             </div>
-// // //           </div>
-
-// // //           {battingRows.length === 0 ? (
-// // //             <div className="scorecard-empty-row">No batting data yet</div>
-// // //           ) : (
-// // //             battingRows.map((batter) => {
-// // //               const isCurrent =
-// // //                 batter.name === strikerName || batter.name === nonStrikerName;
-
-// // //               return (
-// // //                 <div
-// // //                   key={batter.name}
-// // //                   className={`scorecard-batting-row ${
-// // //                     batter.wicket ? "scorecard-dismissed" : ""
-// // //                   }`}
-// // //                 >
-// // //                   <div className="scorecard-batter-main">
-// // //                     <div className="scorecard-batter-name">
-// // //                       <strong>{batter.name}</strong>
-
-// // //                       {isCurrent && !batter.wicket && (
-// // //                         <span className="batting-now">●</span>
-// // //                       )}
-// // //                     </div>
-
-// // //                     <div
-// // //                       className={`scorecard-dismissal ${
-// // //                         batter.wicket ? "dismissal-out" : ""
-// // //                       }`}
-// // //                     >
-// // //                       {batter.dismissal}
-// // //                     </div>
-// // //                   </div>
-
-// // //                   <div className="scorecard-batting-stats">
-// // //                     <strong>{batter.runs}</strong>
-
-// // //                     <span>{batter.balls}</span>
-
-// // //                     <span>{batter.fours}</span>
-
-// // //                     <span>{batter.sixes}</span>
-
-// // //                     <span>{formatSR(batter.runs, batter.balls)}</span>
-// // //                   </div>
-// // //                 </div>
-// // //               );
-// // //             })
-// // //           )}
-
-// // //           {/* EXTRAS */}
-
-// // //           <div className="scorecard-summary-row">
-// // //             <strong>Extras</strong>
-
-// // //             <span>
-// // //               {extras.total} ( b {extras.byes}, lb {extras.legByes}, w{" "}
-// // //               {extras.wides}, nb {extras.noBalls})
-// // //             </span>
-// // //           </div>
-
-// // //           {/* TOTAL */}
-
-// // //           <div className="scorecard-total-row">
-// // //             <strong>Total</strong>
-
-// // //             <strong>
-// // //               {number(score?.runs)}-{number(score?.wickets)} (
-// // //               {score?.overs || "0.0"})
-// // //             </strong>
-// // //           </div>
-
-// // //           {/* DID NOT BAT */}
-
-// // //           <div className="scorecard-did-not-bat">
-// // //             <strong>Did not Bat</strong>
-
-// // //             <span>No unused batting players loaded</span>
-// // //           </div>
-// // //         </div>
-
-// // //         {/* =================================================
-// // //           LAST WICKET
-// // //       ================================================= */}
-
-// // //         {fallOfWickets.length > 0 && (
-// // //           <div className="scorecard-latest-wicket">
-// // //             <div className="latest-wicket-left">
-// // //               <span>LAST WICKET</span>
-
-// // //               <strong>{fallOfWickets[fallOfWickets.length - 1].batsman}</strong>
-
-// // //               <small>{fallOfWickets[fallOfWickets.length - 1].dismissal}</small>
-// // //             </div>
-
-// // //             <div className="latest-wicket-arrow">→</div>
-
-// // //             <div className="latest-wicket-right">
-// // //               <span>BOWLER</span>
-
-// // //               <strong>{fallOfWickets[fallOfWickets.length - 1].bowler}</strong>
-
-// // //               <small>Wicket delivery</small>
-// // //             </div>
-// // //           </div>
-// // //         )}
-
-// // //         {/* =================================================
-// // //           BOWLING
-// // //       ================================================= */}
-
-// // //         <div className="scorecard-table-section">
-// // //           <div className="scorecard-section-title">Bowling</div>
-
-// // //           <div className="scorecard-bowling-heading">
-// // //             <span>Bowler</span>
-
-// // //             <div>
-// // //               <span>O</span>
-// // //               <span>M</span>
-// // //               <span>R</span>
-// // //               <span>W</span>
-// // //               <span>NB</span>
-// // //               <span>WD</span>
-// // //               <span>ECO</span>
-// // //             </div>
-// // //           </div>
-
-// // //           {bowlingRows.length === 0 ? (
-// // //             <div className="scorecard-empty-row">No bowling data yet</div>
-// // //           ) : (
-// // //             bowlingRows.map((bowler) => (
-// // //               <div key={bowler.name} className="scorecard-bowling-row">
-// // //                 <strong>{bowler.name}</strong>
-
-// // //                 <div>
-// // //                   <span>{bowler.overs}</span>
-
-// // //                   <span>{bowler.maidens}</span>
-
-// // //                   <span>{bowler.runs}</span>
-
-// // //                   <span className={bowler.wickets > 0 ? "bowler-wickets" : ""}>
-// // //                     {bowler.wickets}
-// // //                   </span>
-
-// // //                   <span>{bowler.noBalls}</span>
-
-// // //                   <span>{bowler.wides}</span>
-
-// // //                   <span>{bowler.economy}</span>
-// // //                 </div>
-// // //               </div>
-// // //             ))
-// // //           )}
-// // //         </div>
-
-// // //         {/* =================================================
-// // //           FALL OF WICKETS
-// // //       ================================================= */}
-
-// // //         <div className="scorecard-table-section">
-// // //           <div className="scorecard-section-title">Fall of Wickets</div>
-
-// // //           <div className="scorecard-fow-heading">
-// // //             <span>Batsman</span>
-// // //             <span>Score</span>
-// // //             <span>Over</span>
-// // //           </div>
-
-// // //           {fallOfWickets.length === 0 ? (
-// // //             <div className="scorecard-empty-row">No wickets yet</div>
-// // //           ) : (
-// // //             fallOfWickets.map((wicket) => (
-// // //               <div
-// // //                 key={`${wicket.batsman}-${wicket.number}`}
-// // //                 className="scorecard-fow-row"
-// // //               >
-// // //                 <div>
-// // //                   <strong>{wicket.batsman}</strong>
-
-// // //                   <small>{wicket.dismissal}</small>
-// // //                 </div>
-
-// // //                 <strong>{wicket.score}</strong>
-
-// // //                 <span>{wicket.over}</span>
-// // //               </div>
-// // //             ))
-// // //           )}
-// // //         </div>
-// // //       </section>
-// // //     );
-// // //   };
-
-// // //   /* -------------------------------------------------------
-// // //      MATCH STATE
-// // //   ------------------------------------------------------- */
-
-// // //   const [matches, setMatches] = useState([]);
-// // //   const [tournaments, setTournaments] = useState([]);
-// // //   const [selectedTournamentId, setSelectedTournamentId] = useState("");
-// // //   const [selectedMatch, setSelectedMatch] = useState(null);
-// // //   const [matchId, setMatchId] = useState("");
-// // //   const [currentInningsId, setCurrentInningsId] = useState(null);
-
-// // //   const [loading, setLoading] = useState(false);
-// // //   const [saving, setSaving] = useState(false);
-
-// // //   const [error, setError] = useState("");
-// // //   const [lastAction, setLastAction] = useState("");
-
-// // //   /* -------------------------------------------------------
-// // //      SCORE STATE
-// // //   ------------------------------------------------------- */
-
-// // //   const [score, setScore] = useState(emptyScore);
-
-// // //   const [strikerName, setStrikerName] = useState("");
-// // //   const [nonStrikerName, setNonStrikerName] = useState("");
-// // //   const [bowlerName, setBowlerName] = useState("");
-// // //   const [nextBowlerName, setNextBowlerName] = useState("");
-// // //   const [registeredPlayers, setRegisteredPlayers] = useState([]);
-// // //   const [playersLoading, setPlayersLoading] = useState(false);
-
-// // //   const [currentOverBalls, setCurrentOverBalls] = useState([]);
-// // //   const [history, setHistory] = useState([]);
-
-// // //   const [selectedRuns, setSelectedRuns] = useState(0);
-
-// // //   /* -------------------------------------------------------
-// // //      MATCH STATUS
-// // //   ------------------------------------------------------- */
-
-// // //   const [inningsCompleted, setInningsCompleted] = useState(false);
-// // //   const [matchCompleted, setMatchCompleted] = useState(false);
-// // //   const [bowlerChangeRequired, setBowlerChangeRequired] = useState(false);
-
-// // //   const [matchResult, setMatchResult] = useState(null);
-// // //   const [firstInningsRuns, setFirstInningsRuns] = useState(null);
-// // //   const [superOverActive, setSuperOverActive] = useState(false);
-// // //   const [superOverInningsNumber, setSuperOverInningsNumber] = useState(0);
-// // //   const [superOverFirstRuns, setSuperOverFirstRuns] = useState(null);
-
-// // //   const [showCompletedMatchList, setShowCompletedMatchList] = useState(false);
-
-// // //   /* -------------------------------------------------------
-// // //      MANUAL EXCEPTION STATE
-// // //   ------------------------------------------------------- */
-
-// // //   const [showExceptionPanel, setShowExceptionPanel] = useState(false);
-
-// // //   const [exceptionType, setExceptionType] = useState("NO_BALL");
-
-// // //   const [exceptionRuns, setExceptionRuns] = useState(0);
-
-// // //   const [exceptionWicket, setExceptionWicket] = useState(false);
-
-// // //   const [exceptionWicketType, setExceptionWicketType] = useState("RUN_OUT");
-
-// // //   const [exceptionDescription, setExceptionDescription] = useState("");
-
-// // //   /* -------------------------------------------------------
-// // //      PERMISSION
-// // //   ------------------------------------------------------- */
-
-// // //   const canUpdate = useMemo(() => canManageScores(), []);
-
-// // //   /* =======================================================
-// // //      LOAD MATCHES
-// // //   ======================================================= */
-
-// // //   const loadMatches = async () => {
-// // //     try {
-// // //       setLoading(true);
-// // //       setError("");
-
-// // //       if (!selectedTournamentId) {
-// // //         setMatches([]);
-// // //         return;
-// // //       }
-
-// // //       const response = await matchAPI.getAll();
-// // //       const data = normalizeResponse(response);
-
-// // //       const allMatches = (
-// // //         Array.isArray(data)
-// // //           ? data
-// // //           : data?.data || data?.content || data?.matches || []
-// // //       ).map(normalizeMatch);
-
-// // //       const list = allMatches.filter(
-// // //         (match) =>
-// // //           String(getTournamentId(match)) === String(selectedTournamentId),
-// // //       );
-
-// // //       setMatches(list);
-// // //     } catch (err) {
-// // //       console.error("LOAD MATCHES ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to load matches.",
-// // //       );
-// // //     } finally {
-// // //       setLoading(false);
-// // //     }
-// // //   };
-
-// // //   const loadTournaments = async () => {
-// // //     const response = await tournamentAPI.getAll();
-// // //     const data = normalizeResponse(response);
-// // //     const list = Array.isArray(data)
-// // //       ? data
-// // //       : data?.data || data?.content || data?.tournaments || [];
-
-// // //     setTournaments(
-// // //       list
-// // //         .filter((tournament) => tournament?.id)
-// // //         .map((tournament) => ({
-// // //           ...tournament,
-// // //           name: getTournamentName(tournament),
-// // //         })),
-// // //     );
-// // //   };
-
-// // //   useEffect(() => {
-// // //     loadTournaments().catch((err) => {
-// // //       console.error("LOAD TOURNAMENTS ERROR:", err);
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to load tournaments.",
-// // //       );
-// // //     });
-// // //   }, []);
-
-// // //   useEffect(() => {
-// // //     setSelectedMatch(null);
-// // //     setMatchId("");
-// // //     resetScoreboardUI();
-
-// // //     if (selectedTournamentId) {
-// // //       loadMatches();
-// // //     } else {
-// // //       setMatches([]);
-// // //     }
-// // //   }, [selectedTournamentId]);
-
-// // //   /* =======================================================
-// // //      LOAD REGISTERED PLAYERS FOR THIS MATCH
-// // //   ======================================================= */
-// // //   useEffect(() => {
-// // //     let cancelled = false;
-// // //     const loadPlayers = async () => {
-// // //       if (!selectedMatch) {
-// // //         setRegisteredPlayers([]);
-// // //         return;
-// // //       }
-// // //       try {
-// // //         setPlayersLoading(true);
-// // //         const response = await playerAPI.getAll();
-// // //         const data = normalizeResponse(response);
-// // //         const rows = Array.isArray(data)
-// // //           ? data
-// // //           : data?.data || data?.content || data?.players || [];
-// // //         if (!cancelled) setRegisteredPlayers(rows.filter(Boolean));
-// // //       } catch (err) {
-// // //         console.error("LOAD REGISTERED PLAYERS ERROR:", err);
-// // //         if (!cancelled) setRegisteredPlayers([]);
-// // //       } finally {
-// // //         if (!cancelled) setPlayersLoading(false);
-// // //       }
-// // //     };
-// // //     loadPlayers();
-// // //     return () => {
-// // //       cancelled = true;
-// // //     };
-// // //   }, [selectedMatch?.id, selectedMatch?.matchId]);
-
-// // //   const normalizePlayerOption = (player) => ({
-// // //     id: player?.id ?? player?.playerId ?? player?.player_id ?? player?.name,
-// // //     name: String(
-// // //       player?.name || player?.playerName || player?.fullName || "",
-// // //     ).trim(),
-// // //     teamId:
-// // //       player?.teamId ??
-// // //       player?.team?.id ??
-// // //       player?.team_id ??
-// // //       player?.team?.teamId,
-// // //     teamName: String(
-// // //       player?.team?.teamName ||
-// // //         player?.team?.name ||
-// // //         player?.teamName ||
-// // //         player?.team_name ||
-// // //         "",
-// // //     ).trim(),
-// // //     role: String(player?.role || player?.playerRole || "").toLowerCase(),
-// // //   });
-
-// // //   const team1IdForPlayers = getTeamId(selectedMatch, 1);
-// // //   const team2IdForPlayers = getTeamId(selectedMatch, 2);
-// // //   const team1NameForPlayers = getTeamName(selectedMatch, 1);
-// // //   const team2NameForPlayers = getTeamName(selectedMatch, 2);
-// // //   const activeBattingSide =
-// // //     String(score?.teamName || "") === String(team2NameForPlayers) ? 2 : 1;
-// // //   const activeBowlingSide = 3 - activeBattingSide;
-// // //   const battingTeamIdForPlayers =
-// // //     activeBattingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
-// // //   const bowlingTeamIdForPlayers =
-// // //     activeBowlingSide === 1 ? team1IdForPlayers : team2IdForPlayers;
-// // //   const battingTeamNameForPlayers =
-// // //     activeBattingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
-// // //   const bowlingTeamNameForPlayers =
-// // //     activeBowlingSide === 1 ? team1NameForPlayers : team2NameForPlayers;
-// // //   const playersForTeam = (teamId, teamName) =>
-// // //     registeredPlayers
-// // //       .map(normalizePlayerOption)
-// // //       .filter(
-// // //         (player) =>
-// // //           player.name &&
-// // //           ((teamId != null &&
-// // //             player.teamId != null &&
-// // //             String(player.teamId) === String(teamId)) ||
-// // //             (teamName &&
-// // //               player.teamName &&
-// // //               player.teamName.toLowerCase() ===
-// // //                 String(teamName).toLowerCase())),
-// // //       )
-// // //       .filter(
-// // //         (player, index, list) =>
-// // //           list.findIndex(
-// // //             (candidate) =>
-// // //               candidate.name.toLowerCase() === player.name.toLowerCase(),
-// // //           ) === index,
-// // //       )
-// // //       .sort((a, b) => a.name.localeCompare(b.name));
-// // //   const battingTeamPlayers = playersForTeam(
-// // //     battingTeamIdForPlayers,
-// // //     battingTeamNameForPlayers,
-// // //   );
-// // //   const bowlingTeamPlayers = playersForTeam(
-// // //     bowlingTeamIdForPlayers,
-// // //     bowlingTeamNameForPlayers,
-// // //   );
-
-// // //   /* =======================================================
-// // //      RESET UI
-// // //   ======================================================= */
-
-// // //   const resetScoreboardUI = () => {
-// // //     setScore(emptyScore);
-
-// // //     setStrikerName("");
-// // //     setNonStrikerName("");
-// // //     setBowlerName("");
-// // //     setNextBowlerName("");
-
-// // //     setCurrentOverBalls([]);
-// // //     setHistory([]);
-
-// // //     setSelectedRuns(0);
-
-// // //     setInningsCompleted(false);
-// // //     setMatchCompleted(false);
-// // //     setBowlerChangeRequired(false);
-
-// // //     setMatchResult(null);
-// // //     setFirstInningsRuns(null);
-
-// // //     setLastAction("");
-
-// // //     setShowExceptionPanel(false);
-
-// // //     setExceptionType("NO_BALL");
-// // //     setExceptionRuns(0);
-// // //     setExceptionWicket(false);
-// // //     setExceptionWicketType("RUN_OUT");
-// // //     setExceptionDescription("");
-// // //   };
-
-// // //   /* =======================================================
-// // //      INITIALIZE MATCH
-// // //   ======================================================= */
-
-// // //   const initializeMatch = async (match) => {
-// // //     const id = getMatchId(match);
-
-// // //     if (!id) return;
-
-// // //     try {
-// // //       setLoading(true);
-// // //       setError("");
-
-// // //       setSelectedMatch(match);
-// // //       setMatchId(id);
-
-// // //       resetScoreboardUI();
-
-// // //       const status = getMatchStatus(match);
-// // //       const shouldLoadScoreData = [
-// // //         "LIVE",
-// // //         "COMPLETED",
-// // //         "INNINGS_COMPLETED",
-// // //       ].includes(status);
-
-// // //       /* CURRENT SCORE / INNINGS
-// // //        *
-// // //        * Scheduled matches normally do not have score data yet.
-// // //        * Do not call the backend endpoints in that state because
-// // //        * they correctly return 404 when no score/innings exists.
-// // //        */
-// // //       if (shouldLoadScoreData) {
-// // //         try {
-// // //           const scoreResponse = await scoreAPI.getCurrent(id);
-
-// // //           const scoreData = normalizeResponse(scoreResponse);
-
-// // //           if (scoreData && Object.keys(scoreData).length > 0) {
-// // //             const balls = getBallCount(scoreData?.overs);
-
-// // //             setScore({
-// // //               ...emptyScore,
-// // //               ...scoreData,
-// // //               balls,
-// // //               overs: scoreData?.overs || formatOvers(balls),
-// // //               striker: {
-// // //                 ...emptyBatsman,
-// // //                 ...(scoreData?.striker || {}),
-// // //               },
-// // //               nonStriker: {
-// // //                 ...emptyBatsman,
-// // //                 ...(scoreData?.nonStriker || {}),
-// // //               },
-// // //               bowler: {
-// // //                 ...emptyBowler,
-// // //                 ...(scoreData?.bowler || {}),
-// // //               },
-// // //             });
-
-// // //             setStrikerName(scoreData?.striker?.name || "");
-// // //             setNonStrikerName(scoreData?.nonStriker?.name || "");
-// // //             setBowlerName(scoreData?.bowler?.name || "");
-// // //           }
-// // //         } catch (err) {
-// // //           console.log("No current score yet.");
-// // //         }
-
-// // //         try {
-// // //           const inningsResponse = await inningsAPI.getCurrent(id);
-
-// // //           const inningsPayload = normalizeResponse(inningsResponse);
-// // //           const inningsData = Array.isArray(inningsPayload)
-// // //             ? inningsPayload[inningsPayload.length - 1]
-// // //             : inningsPayload?.data || inningsPayload;
-
-// // //           if (inningsData) {
-// // //             setCurrentInningsId(inningsData?.id || null);
-// // //             const inningsRuns = Number(
-// // //               inningsData?.runs ||
-// // //                 inningsData?.totalRuns ||
-// // //                 inningsData?.score ||
-// // //                 0,
-// // //             );
-
-// // //             const inningsWickets = Number(
-// // //               inningsData?.wickets || inningsData?.totalWickets || 0,
-// // //             );
-
-// // //             const inningsOvers =
-// // //               inningsData?.overs ||
-// // //               formatOvers(getBallCount(inningsData?.overs));
-
-// // //             const inningsBalls = getBallCount(inningsOvers);
-
-// // //             setScore((prev) => ({
-// // //               ...prev,
-// // //               runs: inningsRuns || prev.runs,
-// // //               wickets: inningsWickets || prev.wickets,
-// // //               balls: inningsBalls || prev.balls,
-// // //               overs: inningsOvers || prev.overs,
-// // //               teamName:
-// // //                 inningsData?.battingTeam?.name ||
-// // //                 inningsData?.teamName ||
-// // //                 prev.teamName,
-// // //               target:
-// // //                 inningsData?.target || inningsData?.targetRuns || prev.target,
-// // //             }));
-// // //           }
-// // //         } catch (err) {
-// // //           console.log("No innings data yet.");
-// // //         }
-// // //       }
-
-// // //       const completed = status === "COMPLETED";
-
-// // //       setMatchCompleted(completed);
-
-// // //       setInningsCompleted(status === "INNINGS_COMPLETED" || completed);
-
-// // //       if (completed) {
-// // //         setMatchResult({
-// // //           winner: getWinnerFromMatch(match),
-// // //           result: match?.result || "Match completed",
-// // //           firstInningsScore: match?.team1Score ?? match?.team1Runs ?? null,
-// // //           secondInningsScore: match?.team2Score ?? match?.team2Runs ?? null,
-// // //           winnerTeam: null,
-// // //           resultType: "COMPLETED",
-// // //         });
-
-// // //         if (match?.team1Score !== undefined && match?.team1Score !== null) {
-// // //           setFirstInningsRuns(Number(match.team1Score));
-// // //         }
-// // //       }
-// // //     } catch (err) {
-// // //       console.error("INITIALIZE MATCH ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message || err?.message || "Unable to open match.",
-// // //       );
-// // //     } finally {
-// // //       setLoading(false);
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      SELECT MATCH
-// // //   ======================================================= */
-
-// // //   const handleMatchSelect = async (event) => {
-// // //     const id = event.target.value;
-
-// // //     if (!id) {
-// // //       setSelectedMatch(null);
-// // //       setMatchId("");
-// // //       resetScoreboardUI();
-// // //       return;
-// // //     }
-
-// // //     const match = matches.find(
-// // //       (item) => String(getMatchId(item)) === String(id),
-// // //     );
-
-// // //     if (match) {
-// // //       await initializeMatch(match);
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      START MATCH
-// // //   ======================================================= */
-
-// // //   const handleStartMatch = async () => {
-// // //     if (!canUpdate) {
-// // //       setError("You do not have permission to start this match.");
-// // //       return;
-// // //     }
-
-// // //     if (!matchId) {
-// // //       setError("Please select a match first.");
-// // //       return;
-// // //     }
-
-// // //     try {
-// // //       setSaving(true);
-// // //       setError("");
-
-// // //       await matchAPI.start(matchId);
-
-// // //       setLastAction("Match started successfully.");
-
-// // //       await loadMatches();
-
-// // //       const refreshedMatch =
-// // //         matches.find((item) => String(getMatchId(item)) === String(matchId)) ||
-// // //         selectedMatch;
-
-// // //       if (refreshedMatch) {
-// // //         await initializeMatch({
-// // //           ...refreshedMatch,
-// // //           status: "LIVE",
-// // //         });
-// // //       }
-// // //     } catch (err) {
-// // //       console.error("START MATCH ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to start match.",
-// // //       );
-// // //     } finally {
-// // //       setSaving(false);
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      ANOTHER MATCH
-// // //   ======================================================= */
-
-// // //   const handleAnotherMatch = () => {
-// // //     setSuperOverActive(false);
-// // //     setSuperOverInningsNumber(0);
-// // //     setSuperOverFirstRuns(null);
-// // //     setSelectedMatch(null);
-// // //     setMatchId("");
-// // //     resetScoreboardUI();
-// // //     setShowCompletedMatchList(false);
-// // //   };
-
-// // //   /* =======================================================
-// // //      BALL ENTRY
-// // //   ======================================================= */
-
-// // //   const createBallEntry = ({
-// // //     label,
-// // //     teamRuns,
-// // //     batsmanRuns = 0,
-// // //     wicket = false,
-// // //     legalBall = true,
-// // //     wicketType = "",
-// // //     description = "",
-// // //   }) => {
-// // //     return {
-// // //       id: `${Date.now()}-${Math.random()}`,
-
-// // //       label,
-
-// // //       teamRuns: Number(teamRuns || 0),
-
-// // //       batsmanRuns: Number(batsmanRuns || 0),
-
-// // //       wicket: Boolean(wicket),
-
-// // //       legalBall: Boolean(legalBall),
-
-// // //       wicketType,
-
-// // //       description,
-
-// // //       overBallNumber: currentOverBalls.length + 1,
-
-// // //       striker: strikerName,
-
-// // //       nonStriker: nonStrikerName,
-
-// // //       bowler: bowlerName,
-
-// // //       timestamp: new Date().toLocaleTimeString(),
-// // //     };
-// // //   };
-
-// // //   /* =======================================================
-// // //      CORE DELIVERY FUNCTION
-// // //   ======================================================= */
-
-// // //   const recordDelivery = async ({
-// // //     runs = 0,
-// // //     batsmanRuns = null,
-// // //     wicket = false,
-// // //     label = "",
-// // //     legalBall = true,
-// // //     wicketType = "",
-// // //     description = "",
-// // //   }) => {
-// // //     if (!canUpdate) {
-// // //       setError("You do not have permission to update scores.");
-// // //       return false;
-// // //     }
-
-// // //     if (!matchId) {
-// // //       setError("Please select a match.");
-// // //       return false;
-// // //     }
-
-// // //     if (matchCompleted || inningsCompleted) {
-// // //       setError("This innings/match has already been completed.");
-// // //       return false;
-// // //     }
-
-// // //     if (bowlerChangeRequired) {
-// // //       setError("Please enter the new bowler before recording a ball.");
-// // //       return false;
-// // //     }
-
-// // //     if (!strikerName || !nonStrikerName || !bowlerName) {
-// // //       setError("Please enter striker, non-striker and bowler before scoring.");
-// // //       return false;
-// // //     }
-
-// // //     const numericRuns = Number(runs || 0);
-
-// // //     const numericBatsmanRuns =
-// // //       batsmanRuns === null ? numericRuns : Number(batsmanRuns || 0);
-
-// // //     if (numericRuns < 0 || numericBatsmanRuns < 0) {
-// // //       setError("Runs cannot be negative.");
-// // //       return false;
-// // //     }
-
-// // //     if (numericBatsmanRuns > numericRuns) {
-// // //       setError("Batsman runs cannot be greater than total team runs.");
-// // //       return false;
-// // //     }
-
-// // //     try {
-// // //       setSaving(true);
-// // //       setError("");
-
-// // //       /* ---------------------------------------------------
-// // //          SEND TO BACKEND
-// // //       --------------------------------------------------- */
-
-// // //       await scoreAPI.recordBall({
-// // //         matchId: Number(matchId),
-
-// // //         runs: numericRuns,
-
-// // //         wicket: Boolean(wicket),
-
-// // //         ballType: label,
-
-// // //         batsmanRuns: numericBatsmanRuns,
-
-// // //         wicketType: wicket ? wicketType : null,
-
-// // //         description: description || null,
-
-// // //         legalBall: Boolean(legalBall),
-// // //       });
-
-// // //       /* ---------------------------------------------------
-// // //          SCORE UPDATE
-// // //       --------------------------------------------------- */
-
-// // //       const previousScore = score;
-
-// // //       const newRuns = Number(previousScore.runs || 0) + numericRuns;
-
-// // //       const newWickets = Number(previousScore.wickets || 0) + (wicket ? 1 : 0);
-
-// // //       const newBalls = Number(previousScore.balls || 0) + (legalBall ? 1 : 0);
-
-// // //       const newOvers = formatOvers(newBalls);
-
-// // //       /* ---------------------------------------------------
-// // //          STRIKER UPDATE
-// // //       --------------------------------------------------- */
-
-// // //       const updatedStriker = {
-// // //         ...previousScore.striker,
-
-// // //         name: strikerName,
-
-// // //         runs: Number(previousScore.striker?.runs || 0) + numericBatsmanRuns,
-
-// // //         balls: Number(previousScore.striker?.balls || 0) + (legalBall ? 1 : 0),
-
-// // //         fours:
-// // //           Number(previousScore.striker?.fours || 0) +
-// // //           (numericBatsmanRuns === 4 ? 1 : 0),
-
-// // //         sixes:
-// // //           Number(previousScore.striker?.sixes || 0) +
-// // //           (numericBatsmanRuns === 6 ? 1 : 0),
-// // //       };
-
-// // //       /* ---------------------------------------------------
-// // //          BOWLER UPDATE
-// // //       --------------------------------------------------- */
-
-// // //       const updatedBowler = {
-// // //         ...previousScore.bowler,
-
-// // //         name: bowlerName,
-
-// // //         runs: Number(previousScore.bowler?.runs || 0) + numericRuns,
-
-// // //         wickets: Number(previousScore.bowler?.wickets || 0) + (wicket ? 1 : 0),
-
-// // //         balls: Number(previousScore.bowler?.balls || 0) + (legalBall ? 1 : 0),
-// // //       };
-
-// // //       /* ---------------------------------------------------
-// // //          UPDATE SCORE
-// // //       --------------------------------------------------- */
-
-// // //       setScore((prev) => ({
-// // //         ...prev,
-
-// // //         runs: newRuns,
-
-// // //         wickets: newWickets,
-
-// // //         balls: newBalls,
-
-// // //         overs: newOvers,
-
-// // //         striker: updatedStriker,
-
-// // //         bowler: updatedBowler,
-// // //       }));
-
-// // //       /* ---------------------------------------------------
-// // //          DISPLAY ENTRY
-// // //       --------------------------------------------------- */
-
-// // //       const entry = createBallEntry({
-// // //         label,
-// // //         teamRuns: numericRuns,
-// // //         batsmanRuns: numericBatsmanRuns,
-// // //         wicket,
-// // //         legalBall,
-// // //         wicketType,
-// // //         description,
-// // //       });
-
-// // //       setCurrentOverBalls((prev) => {
-// // //         const next = [...prev, entry];
-
-// // //         return next;
-// // //       });
-
-// // //       setHistory((prev) => [
-// // //         ...prev,
-
-// // //         {
-// // //           ...entry,
-
-// // //           previousScore: {
-// // //             ...previousScore,
-
-// // //             striker: {
-// // //               ...previousScore.striker,
-// // //             },
-
-// // //             nonStriker: {
-// // //               ...previousScore.nonStriker,
-// // //             },
-
-// // //             bowler: {
-// // //               ...previousScore.bowler,
-// // //             },
-// // //           },
-// // //         },
-// // //       ]);
-
-// // //       /* ---------------------------------------------------
-// // //          STRIKE ROTATION
-// // //       --------------------------------------------------- */
-
-// // //       let shouldSwapStrike = numericBatsmanRuns % 2 === 1;
-
-// // //       /* ---------------------------------------------------
-// // //          WICKET
-// // //       --------------------------------------------------- */
-
-// // //       if (wicket) {
-// // //         setStrikerName("");
-// // //         setScore((prev) => ({
-// // //           ...prev,
-// // //           striker: {
-// // //             ...emptyBatsman,
-// // //           },
-// // //         }));
-// // //       }
-
-// // //       /* ---------------------------------------------------
-// // //          END OF OVER
-// // //       --------------------------------------------------- */
-
-// // //       if (legalBall && newBalls % 6 === 0) {
-// // //         shouldSwapStrike = !shouldSwapStrike;
-
-// // //         setCurrentOverBalls([]);
-
-// // //         setBowlerChangeRequired(true);
-
-// // //         setNextBowlerName("");
-
-// // //         setLastAction(
-// // //           `${label || "Ball"} recorded. Over completed. Enter new bowler.`,
-// // //         );
-// // //       } else {
-// // //         setLastAction(`${label || "Ball"} recorded successfully.`);
-// // //       }
-
-// // //       /* ---------------------------------------------------
-// // //          STRIKE SWAP
-// // //       --------------------------------------------------- */
-
-// // //       if (!wicket && shouldSwapStrike) {
-// // //         const rotatedStriker = nonStrikerName;
-// // //         const rotatedNonStriker = strikerName;
-
-// // //         setStrikerName(rotatedStriker);
-// // //         setNonStrikerName(rotatedNonStriker);
-
-// // //         setScore((prev) => ({
-// // //           ...prev,
-// // //           striker: {
-// // //             ...prev.nonStriker,
-// // //             name: rotatedStriker,
-// // //           },
-// // //           nonStriker: {
-// // //             ...prev.striker,
-// // //             name: rotatedNonStriker,
-// // //           },
-// // //         }));
-// // //       }
-
-// // //       /* ---------------------------------------------------
-// // //          TARGET CHECK
-// // //       --------------------------------------------------- */
-
-// // //       const target = Number(previousScore.target || 0);
-
-// // //       if (target > 0 && newRuns >= target) {
-// // //         const result = getFinalMatchResult(newRuns, newWickets);
-
-// // //         setMatchResult(result);
-// // //         setMatchCompleted(true);
-// // //         setInningsCompleted(true);
-// // //         setLastAction(result.result);
-
-// // //         try {
-// // //           await matchAPI.update(
-// // //             matchId,
-// // //             buildMatchUpdatePayload(selectedMatch, {
-// // //               status: "COMPLETED",
-// // //               team1Score: result.firstInningsScore,
-// // //               team2Score: result.secondInningsScore,
-// // //               result: result.result,
-// // //             }),
-// // //           );
-
-// // //           setSelectedMatch((previous) => ({
-// // //             ...previous,
-// // //             status: "COMPLETED",
-// // //             team1Score: result.firstInningsScore,
-// // //             team2Score: result.secondInningsScore,
-// // //             result: result.result,
-// // //             winner: result.winner,
-// // //           }));
-
-// // //           await loadMatches();
-// // //         } catch (completeError) {
-// // //           console.error("AUTO COMPLETE ERROR:", completeError);
-// // //         }
-// // //       }
-
-// // //       /* ---------------------------------------------------
-// // //          ALL OUT
-// // //       --------------------------------------------------- */
-
-// // //       if (newWickets >= 10) {
-// // //         setInningsCompleted(true);
-
-// // //         if (target > 0 && !matchCompleted) {
-// // //           const result = getFinalMatchResult(newRuns, newWickets);
-
-// // //           setMatchResult(result);
-// // //           setMatchCompleted(true);
-// // //           setLastAction(result.result);
-
-// // //           try {
-// // //             await matchAPI.update(matchId, {
-// // //               ...selectedMatch,
-// // //               status: "COMPLETED",
-// // //               team1Score: result.firstInningsScore,
-// // //               team2Score: result.secondInningsScore,
-// // //               result: result.result,
-// // //               winner: result.winner,
-// // //             });
-
-// // //             setSelectedMatch((previous) => ({
-// // //               ...previous,
-// // //               status: "COMPLETED",
-// // //               team1Score: result.firstInningsScore,
-// // //               team2Score: result.secondInningsScore,
-// // //               result: result.result,
-// // //               winner: result.winner,
-// // //             }));
-
-// // //             await loadMatches();
-// // //           } catch (completeError) {
-// // //             console.error("AUTO COMPLETE ALL OUT ERROR:", completeError);
-// // //           }
-// // //         } else if (!matchCompleted) {
-// // //           setLastAction("All out. Innings completed.");
-// // //         }
-// // //       }
-
-// // //       return true;
-// // //     } catch (err) {
-// // //       console.error("RECORD BALL ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to record delivery.",
-// // //       );
-
-// // //       return false;
-// // //     } finally {
-// // //       setSaving(false);
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      NORMAL RUN
-// // //   ======================================================= */
-
-// // //   const handleRuns = async (runs) => {
-// // //     setSelectedRuns(runs);
-
-// // //     await recordDelivery({
-// // //       runs,
-// // //       batsmanRuns: runs,
-// // //       wicket: false,
-// // //       label: String(runs),
-// // //       legalBall: true,
-// // //     });
-// // //   };
-
-// // //   /* =======================================================
-// // //      DOT BALL
-// // //   ======================================================= */
-
-// // //   const handleDotBall = async () => {
-// // //     setSelectedRuns(0);
-
-// // //     await recordDelivery({
-// // //       runs: 0,
-// // //       batsmanRuns: 0,
-// // //       wicket: false,
-// // //       label: "0",
-// // //       legalBall: true,
-// // //     });
-// // //   };
-
-// // //   /* =======================================================
-// // //      SIMPLE WIDE
-// // //   ======================================================= */
-
-// // //   const handleWide = async () => {
-// // //     await recordDelivery({
-// // //       runs: 1,
-// // //       batsmanRuns: 0,
-// // //       wicket: false,
-// // //       label: "WD",
-// // //       legalBall: false,
-// // //     });
-// // //   };
-
-// // //   /* =======================================================
-// // //      SIMPLE NO BALL
-// // //   ======================================================= */
-
-// // //   const handleNoBall = async () => {
-// // //     await recordDelivery({
-// // //       runs: 1,
-// // //       batsmanRuns: 0,
-// // //       wicket: false,
-// // //       label: "NB",
-// // //       legalBall: false,
-// // //     });
-// // //   };
-
-// // //   /* =======================================================
-// // //      SIMPLE WICKET
-// // //   ======================================================= */
-
-// // //   const handleWicket = async () => {
-// // //     await recordDelivery({
-// // //       runs: 0,
-// // //       batsmanRuns: 0,
-// // //       wicket: true,
-// // //       label: "W",
-// // //       legalBall: true,
-// // //       wicketType: "WICKET",
-// // //     });
-// // //   };
-
-// // //   /* =======================================================
-// // //      MANUAL EXCEPTION
-// // //   ======================================================= */
-
-// // //   const recordManualException = async () => {
-// // //     let totalRuns = 0;
-// // //     let batsmanRuns = 0;
-// // //     let legalBall = true;
-// // //     let label = "";
-
-// // //     /* ---------------------------------------------------
-// // //        NO BALL
-// // //     --------------------------------------------------- */
-
-// // //     if (exceptionType === "NO_BALL") {
-// // //       const batRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = 1 + batRuns;
-
-// // //       batsmanRuns = batRuns;
-
-// // //       legalBall = false;
-
-// // //       if (exceptionWicket) {
-// // //         label = "NB + W";
-// // //       } else if (batRuns > 0) {
-// // //         label = `NB + ${batRuns}`;
-// // //       } else {
-// // //         label = "NB";
-// // //       }
-// // //     }
-
-// // //     /* ---------------------------------------------------
-// // //        WIDE
-// // //     --------------------------------------------------- */
-
-// // //     if (exceptionType === "WIDE") {
-// // //       const wideRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = 1 + wideRuns;
-
-// // //       batsmanRuns = 0;
-
-// // //       legalBall = false;
-
-// // //       if (exceptionWicket) {
-// // //         label = "WD + W";
-// // //       } else if (wideRuns > 0) {
-// // //         label = `WD + ${wideRuns}`;
-// // //       } else {
-// // //         label = "WD";
-// // //       }
-// // //     }
-
-// // //     /* ---------------------------------------------------
-// // //        LEGAL WICKET
-// // //     --------------------------------------------------- */
-
-// // //     if (exceptionType === "LEGAL_WICKET") {
-// // //       const batRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = batRuns;
-
-// // //       batsmanRuns = batRuns;
-
-// // //       legalBall = true;
-
-// // //       if (batRuns > 0) {
-// // //         label = `${batRuns} + W`;
-// // //       } else {
-// // //         label = "W";
-// // //       }
-// // //     }
-
-// // //     /* ---------------------------------------------------
-// // //        RUN OUT
-// // //     --------------------------------------------------- */
-
-// // //     if (exceptionType === "RUN_OUT") {
-// // //       const batRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = batRuns;
-
-// // //       batsmanRuns = batRuns;
-
-// // //       legalBall = true;
-
-// // //       if (batRuns > 0) {
-// // //         label = `${batRuns} + W (RUN OUT)`;
-// // //       } else {
-// // //         label = "W (RUN OUT)";
-// // //       }
-// // //     }
-
-// // //     const success = await recordDelivery({
-// // //       runs: totalRuns,
-
-// // //       batsmanRuns,
-
-// // //       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-
-// // //       label,
-
-// // //       legalBall,
-
-// // //       wicketType:
-// // //         exceptionWicket || exceptionType === "RUN_OUT"
-// // //           ? exceptionWicketType || "RUN_OUT"
-// // //           : "",
-
-// // //       description: exceptionDescription,
-// // //     });
-
-// // //     if (success) {
-// // //       setExceptionRuns(0);
-
-// // //       setExceptionWicket(false);
-
-// // //       setExceptionWicketType("RUN_OUT");
-
-// // //       setExceptionDescription("");
-
-// // //       setExceptionType("NO_BALL");
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      QUICK EXCEPTION BUTTONS
-// // //   ======================================================= */
-
-// // //   const applyQuickException = async (type) => {
-// // //     if (type === "NB_W") {
-// // //       setExceptionType("NO_BALL");
-// // //       setExceptionRuns(0);
-// // //       setExceptionWicket(true);
-// // //       setExceptionWicketType("RUN_OUT");
-
-// // //       await recordDelivery({
-// // //         runs: 1,
-// // //         batsmanRuns: 0,
-// // //         wicket: true,
-// // //         label: "NB + W",
-// // //         legalBall: false,
-// // //         wicketType: "RUN_OUT",
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "NB_4") {
-// // //       setExceptionType("NO_BALL");
-// // //       setExceptionRuns(4);
-// // //       setExceptionWicket(false);
-
-// // //       await recordDelivery({
-// // //         runs: 5,
-// // //         batsmanRuns: 4,
-// // //         wicket: false,
-// // //         label: "NB + 4",
-// // //         legalBall: false,
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "NB_6") {
-// // //       setExceptionType("NO_BALL");
-// // //       setExceptionRuns(6);
-// // //       setExceptionWicket(false);
-
-// // //       await recordDelivery({
-// // //         runs: 7,
-// // //         batsmanRuns: 6,
-// // //         wicket: false,
-// // //         label: "NB + 6",
-// // //         legalBall: false,
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "WD_W") {
-// // //       setExceptionType("WIDE");
-// // //       setExceptionRuns(0);
-// // //       setExceptionWicket(true);
-// // //       setExceptionWicketType("RUN_OUT");
-
-// // //       await recordDelivery({
-// // //         runs: 1,
-// // //         batsmanRuns: 0,
-// // //         wicket: true,
-// // //         label: "WD + W",
-// // //         legalBall: false,
-// // //         wicketType: "RUN_OUT",
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "WD_4") {
-// // //       setExceptionType("WIDE");
-// // //       setExceptionRuns(4);
-// // //       setExceptionWicket(false);
-
-// // //       await recordDelivery({
-// // //         runs: 5,
-// // //         batsmanRuns: 0,
-// // //         wicket: false,
-// // //         label: "WD + 4",
-// // //         legalBall: false,
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "WD_6") {
-// // //       setExceptionType("WIDE");
-// // //       setExceptionRuns(6);
-// // //       setExceptionWicket(false);
-
-// // //       await recordDelivery({
-// // //         runs: 7,
-// // //         batsmanRuns: 0,
-// // //         wicket: false,
-// // //         label: "WD + 6",
-// // //         legalBall: false,
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "1_W") {
-// // //       await recordDelivery({
-// // //         runs: 1,
-// // //         batsmanRuns: 1,
-// // //         wicket: true,
-// // //         label: "1 + W",
-// // //         legalBall: true,
-// // //         wicketType: "RUN_OUT",
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "2_W") {
-// // //       await recordDelivery({
-// // //         runs: 2,
-// // //         batsmanRuns: 2,
-// // //         wicket: true,
-// // //         label: "2 + W",
-// // //         legalBall: true,
-// // //         wicketType: "RUN_OUT",
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "3_W") {
-// // //       await recordDelivery({
-// // //         runs: 3,
-// // //         batsmanRuns: 3,
-// // //         wicket: true,
-// // //         label: "3 + W",
-// // //         legalBall: true,
-// // //         wicketType: "RUN_OUT",
-// // //       });
-
-// // //       return;
-// // //     }
-
-// // //     if (type === "W") {
-// // //       await recordDelivery({
-// // //         runs: 0,
-// // //         batsmanRuns: 0,
-// // //         wicket: true,
-// // //         label: "W",
-// // //         legalBall: true,
-// // //         wicketType: "RUN_OUT",
-// // //       });
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      CHANGE BOWLER
-// // //   ======================================================= */
-
-// // //   const changeBowler = () => {
-// // //     if (!nextBowlerName.trim()) {
-// // //       setError("Enter the new bowler name.");
-// // //       return;
-// // //     }
-
-// // //     setBowlerName(nextBowlerName.trim());
-
-// // //     setScore((prev) => ({
-// // //       ...prev,
-
-// // //       bowler: {
-// // //         ...emptyBowler,
-// // //         name: nextBowlerName.trim(),
-// // //       },
-// // //     }));
-
-// // //     setNextBowlerName("");
-
-// // //     setBowlerChangeRequired(false);
-
-// // //     setLastAction(`New bowler set: ${nextBowlerName.trim()}`);
-
-// // //     setError("");
-// // //   };
-
-// // //   /* =======================================================
-// // //      UNDO
-// // //   ======================================================= */
-
-// // //   const undoLastBall = async () => {
-// // //     if (!canUpdate) {
-// // //       setError("You do not have permission to undo.");
-// // //       return;
-// // //     }
-
-// // //     if (history.length === 0) {
-// // //       setError("Nothing to undo.");
-// // //       return;
-// // //     }
-
-// // //     /*
-// // //       IMPORTANT:
-// // //       This restores frontend state.
-
-// // //       If your backend has an undo/delete-ball endpoint,
-// // //       connect it here as well.
-// // //     */
-
-// // //     const last = history[history.length - 1];
-
-// // //     if (!last?.previousScore) {
-// // //       setError("Unable to restore previous score.");
-// // //       return;
-// // //     }
-
-// // //     setScore(last.previousScore);
-
-// // //     setStrikerName(last.previousScore?.striker?.name || "");
-// // //     setNonStrikerName(last.previousScore?.nonStriker?.name || "");
-// // //     setBowlerName(last.previousScore?.bowler?.name || "");
-
-// // //     setHistory((prev) => prev.slice(0, -1));
-
-// // //     setCurrentOverBalls((prev) => {
-// // //       if (prev.length > 0) {
-// // //         return prev.slice(0, -1);
-// // //       }
-
-// // //       return [];
-// // //     });
-
-// // //     setBowlerChangeRequired(false);
-
-// // //     setLastAction(`Undo: ${last.label || "last delivery"}`);
-// // //   };
-
-// // //   /* =======================================================
-// // //      END FIRST INNINGS
-// // //   ======================================================= */
-
-// // //   // const endFirstInnings = async () => {
-// // //   //   if (!canUpdate) {
-// // //   //     setError("You do not have permission.");
-// // //   //     return;
-// // //   //   }
-
-// // //   //   if (!matchId) {
-// // //   //     setError("Please select a match.");
-// // //   //     return;
-// // //   //   }
-
-// // //   //   try {
-// // //   //     setSaving(true);
-// // //   //     setError("");
-
-// // //   //     let inningsId = currentInningsId;
-
-// // //   //     if (!inningsId) {
-// // //   //       const response = await inningsAPI.getCurrent(matchId);
-// // //   //       const payload = normalizeResponse(response);
-// // //   //       const latest = Array.isArray(payload)
-// // //   //         ? payload[payload.length - 1]
-// // //   //         : payload?.data || payload;
-// // //   //       inningsId = latest?.id;
-// // //   //     }
-
-// // //   //     if (!inningsId) {
-// // //   //       throw new Error("Current innings was not found.");
-// // //   //     }
-
-// // //   //     await inningsAPI.complete(inningsId);
-// // //   //     setCurrentInningsId(inningsId);
-// // //   //     setInningsCompleted(true);
-// // //   //     setLastAction("First innings completed. Start the second innings.");
-// // //   //   } catch (err) {
-// // //   //     setError(
-// // //   //       err?.response?.data?.message ||
-// // //   //         err?.message ||
-// // //   //         "Unable to complete first innings.",
-// // //   //     );
-// // //   //   } finally {
-// // //   //     setSaving(false);
-// // //   //   }
-// // //   // };
-// // //   const endFirstInnings = async () => {
-// // //     if (!canUpdate) {
-// // //       setError("You do not have permission.");
-// // //       return;
-// // //     }
-
-// // //     if (!matchId) {
-// // //       setError("Please select a match.");
-// // //       return;
-// // //     }
-
-// // //     try {
-// // //       setSaving(true);
-// // //       setError("");
-
-// // //       console.log("ENDING INNINGS");
-// // //       console.log("Match ID:", matchId);
-// // //       console.log("Current innings ID:", currentInningsId);
-
-// // //       let inningsId = currentInningsId;
-
-// // //       // --------------------------------------------------
-// // //       // IF WE DON'T HAVE ID, LOAD CURRENT INNINGS
-// // //       // --------------------------------------------------
-
-// // //       if (!inningsId) {
-// // //         const response = await inningsAPI.getCurrent(Number(matchId));
-
-// // //         const data = response?.data ?? response;
-
-// // //         console.log("CURRENT INNINGS RESPONSE:", data);
-
-// // //         if (Array.isArray(data)) {
-// // //           const liveInnings = data.find(
-// // //             (item) => String(item?.status).toUpperCase() === "LIVE",
-// // //           );
-
-// // //           inningsId = liveInnings?.id || data[data.length - 1]?.id;
-// // //         } else {
-// // //           inningsId = data?.id || data?.data?.id;
-// // //         }
-// // //       }
-
-// // //       // --------------------------------------------------
-// // //       // STILL NO ID
-// // //       // --------------------------------------------------
-
-// // //       if (!inningsId) {
-// // //         throw new Error(
-// // //           "No innings exists for this match. Start the match first.",
-// // //         );
-// // //       }
-
-// // //       console.log("COMPLETING INNINGS ID:", inningsId);
-
-// // //       // --------------------------------------------------
-// // //       // COMPLETE BACKEND INNINGS
-// // //       // --------------------------------------------------
-
-// // //       const response = await inningsAPI.complete(Number(inningsId));
-
-// // //       console.log("INNINGS COMPLETED:", response);
-
-// // //       // --------------------------------------------------
-// // //       // UPDATE FRONTEND
-// // //       // --------------------------------------------------
-
-// // //       setCurrentInningsId(Number(inningsId));
-
-// // //       setInningsCompleted(true);
-
-// // //       setLastAction("First innings completed. Start the second innings.");
-
-// // //       setError("");
-// // //     } catch (err) {
-// // //       console.error("END INNINGS ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.response?.data ||
-// // //           err?.message ||
-// // //           "Unable to complete first innings.",
-// // //       );
-// // //     } finally {
-// // //       setSaving(false);
-// // //     }
-// // //   };
-// // //   /* =======================================================
-// // //      FINAL MATCH RESULT
-// // //   ======================================================= */
-
-// // //   const getFinalMatchResult = (
-// // //     finalRuns = score.runs,
-// // //     finalWickets = score.wickets,
-// // //   ) => {
-// // //     const team1 = getTeamName(selectedMatch, 1);
-// // //     const team2 = getTeamName(selectedMatch, 2);
-// // //     const runs = Number(finalRuns || 0);
-// // //     const wickets = Number(finalWickets || 0);
-// // //     const target = Number(score.target || 0);
-// // //     let firstScore =
-// // //       firstInningsRuns !== null ? Number(firstInningsRuns) : null;
-
-// // //     if (
-// // //       firstScore === null &&
-// // //       selectedMatch?.team1Score !== null &&
-// // //       selectedMatch?.team1Score !== undefined
-// // //     ) {
-// // //       firstScore = Number(selectedMatch.team1Score);
-// // //     }
-// // //     if (firstScore === null && target > 0) firstScore = target - 1;
-
-// // //     // Check a tie before the run/wicket win branches.
-// // //     if (firstScore !== null && runs === firstScore) {
-// // //       return {
-// // //         winner: null,
-// // //         winnerTeam: null,
-// // //         result: "Match Tied",
-// // //         firstInningsScore: firstScore,
-// // //         secondInningsScore: runs,
-// // //         resultType: "TIED",
-// // //       };
-// // //     }
-
-// // //     if (target > 0 && runs >= target) {
-// // //       return {
-// // //         winner: team2,
-// // //         winnerTeam: 2,
-// // //         result: `${team2} won by ${Math.max(0, 10 - wickets)} wickets`,
-// // //         firstInningsScore: firstScore,
-// // //         secondInningsScore: runs,
-// // //         resultType: "WON_BY_WICKETS",
-// // //       };
-// // //     }
-
-// // //     if (firstScore !== null && target > 0 && runs < target) {
-// // //       return {
-// // //         winner: team1,
-// // //         winnerTeam: 1,
-// // //         result: `${team1} won by ${Math.max(0, firstScore - runs)} runs`,
-// // //         firstInningsScore: firstScore,
-// // //         secondInningsScore: runs,
-// // //         resultType: "WON_BY_RUNS",
-// // //       };
-// // //     }
-
-// // //     return {
-// // //       winner: null,
-// // //       winnerTeam: null,
-// // //       result: "Match completed",
-// // //       firstInningsScore: firstScore,
-// // //       secondInningsScore: runs,
-// // //       resultType: "COMPLETED",
-// // //     };
-// // //   };
-
-// // //   const startSuperOver = async () => {
-// // //     if (!canUpdate || !matchId || !selectedMatch) {
-// // //       setError("You do not have permission or no match is selected.");
-// // //       return;
-// // //     }
-
-// // //     const team1Id = getTeamId(selectedMatch, 1);
-// // //     const team2Id = getTeamId(selectedMatch, 2);
-// // //     if (!team1Id || !team2Id) {
-// // //       setError("The selected match does not have both teams.");
-// // //       return;
-// // //     }
-
-// // //     try {
-// // //       setSaving(true);
-// // //       setError("");
-// // //       const newInningsNumber = superOverActive ? superOverInningsNumber + 1 : 3;
-// // //       const pairIndex = Math.floor((newInningsNumber - 3) / 2);
-// // //       const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-// // //       const battingSide =
-// // //         newInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-// // //       const battingTeam = battingSide === 1 ? team1Id : team2Id;
-// // //       const bowlingTeam = battingSide === 1 ? team2Id : team1Id;
-// // //       const response = await inningsAPI.create({
-// // //         matchId: Number(matchId),
-// // //         inningsNumber: newInningsNumber,
-// // //         battingTeamId: Number(battingTeam),
-// // //         bowlingTeamId: Number(bowlingTeam),
-// // //         target: 0,
-// // //       });
-// // //       const inningsData = normalizeResponse(response);
-// // //       await scoreAPI.resetForNewInnings(Number(matchId));
-// // //       await matchAPI.update(
-// // //         matchId,
-// // //         buildMatchUpdatePayload(selectedMatch, {
-// // //           status: "LIVE",
-// // //           result: null,
-// // //         }),
-// // //       );
-
-// // //       setCurrentInningsId(inningsData?.id || null);
-// // //       setSuperOverActive(true);
-// // //       setSuperOverInningsNumber(newInningsNumber);
-// // //       setSuperOverFirstRuns(null);
-// // //       setScore({
-// // //         ...emptyScore,
-// // //         teamName: getTeamName(selectedMatch, battingSide),
-// // //       });
-// // //       setStrikerName("");
-// // //       setNonStrikerName("");
-// // //       setBowlerName("");
-// // //       setNextBowlerName("");
-// // //       setCurrentOverBalls([]);
-// // //       setHistory([]);
-// // //       setSelectedRuns(0);
-// // //       setInningsCompleted(false);
-// // //       setMatchCompleted(false);
-// // //       setMatchResult(null);
-// // //       setBowlerChangeRequired(false);
-// // //       setSelectedMatch((previous) => ({
-// // //         ...previous,
-// // //         status: "LIVE",
-// // //         result: null,
-// // //       }));
-// // //       setLastAction(
-// // //         `Super Over ${pairIndex + 1} started. ${getTeamName(selectedMatch, battingSide)} batting first.`,
-// // //       );
-// // //     } catch (err) {
-// // //       console.error("START SUPER OVER ERROR:", err);
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to start Super Over. Check that the backend supports innings 3 and 4.",
-// // //       );
-// // //     } finally {
-// // //       setSaving(false);
-// // //     }
-// // //   };
-
-// // //   const startSecondInnings = async () => {
-// // //     if (!canUpdate) {
-// // //       setError("You do not have permission.");
-// // //       return;
-// // //     }
-
-// // //     const nextInningsNumber = superOverActive ? superOverInningsNumber + 1 : 2;
-// // //     let battingSide = 2;
-// // //     if (superOverActive) {
-// // //       const pairIndex = Math.floor((nextInningsNumber - 3) / 2);
-// // //       const firstBattingSide = pairIndex % 2 === 0 ? 1 : 2;
-// // //       battingSide =
-// // //         nextInningsNumber % 2 === 1 ? firstBattingSide : 3 - firstBattingSide;
-// // //     }
-// // //     const bowlingSide = 3 - battingSide;
-// // //     const battingTeamId = getTeamId(selectedMatch, battingSide);
-// // //     const bowlingTeamId = getTeamId(selectedMatch, bowlingSide);
-
-// // //     if (!matchId || !battingTeamId || !bowlingTeamId) {
-// // //       setError("The selected match does not have both teams.");
-// // //       return;
-// // //     }
-
-// // //     try {
-// // //       setSaving(true);
-// // //       setError("");
-
-// // //       const firstRuns = Number(score.runs || 0);
-// // //       if (superOverActive) setSuperOverFirstRuns(firstRuns);
-// // //       else setFirstInningsRuns(firstRuns);
-
-// // //       /*
-// // //        * Avoid creating innings 2 twice.
-// // //        * If innings 2 already exists, reuse it.
-// // //        */
-// // //       let existingSecondInnings = null;
-
-// // //       try {
-// // //         const allInningsResponse = await inningsAPI.getByMatch(Number(matchId));
-// // //         const allInnings = normalizeResponse(allInningsResponse);
-// // //         const inningsList = Array.isArray(allInnings)
-// // //           ? allInnings
-// // //           : allInnings?.data ||
-// // //             allInnings?.content ||
-// // //             allInnings?.innings ||
-// // //             [];
-
-// // //         existingSecondInnings =
-// // //           inningsList.find(
-// // //             (item) => Number(item?.inningsNumber) === nextInningsNumber,
-// // //           ) || null;
-// // //       } catch (checkError) {
-// // //         console.log("No existing second innings found.");
-// // //       }
-
-// // //       let inningsData = existingSecondInnings;
-
-// // //       if (!inningsData) {
-// // //         const inningsResponse = await inningsAPI.create({
-// // //           matchId: Number(matchId),
-// // //           inningsNumber: nextInningsNumber,
-// // //           battingTeamId: Number(battingTeamId),
-// // //           bowlingTeamId: Number(bowlingTeamId),
-// // //           target: firstRuns + 1,
-// // //         });
-
-// // //         inningsData = normalizeResponse(inningsResponse);
-// // //       }
-
-// // //       await scoreAPI.resetForNewInnings(Number(matchId));
-
-// // //       setCurrentInningsId(inningsData?.id || null);
-
-// // //       /*
-// // //        * Reset only the second innings UI.
-// // //        * Do not clear firstInningsRuns.
-// // //        */
-// // //       setScore({
-// // //         ...emptyScore,
-// // //         target: Number(
-// // //           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
-// // //         ),
-// // //         teamName: getTeamName(selectedMatch, battingSide),
-// // //       });
-
-// // //       setStrikerName("");
-// // //       setNonStrikerName("");
-// // //       setBowlerName("");
-// // //       setNextBowlerName("");
-
-// // //       setCurrentOverBalls([]);
-// // //       setHistory([]);
-// // //       setSelectedRuns(0);
-
-// // //       setInningsCompleted(false);
-// // //       setMatchCompleted(false);
-// // //       setMatchResult(null);
-// // //       if (superOverActive) setSuperOverInningsNumber(nextInningsNumber);
-// // //       setBowlerChangeRequired(false);
-
-// // //       setLastAction(
-// // //         `${superOverActive ? "Super Over: " : ""}${getTeamName(selectedMatch, battingSide)} batting. Target: ${Number(
-// // //           inningsData?.target || inningsData?.targetRuns || firstRuns + 1,
-// // //         )}.`,
-// // //       );
-// // //     } catch (err) {
-// // //       console.error("START SECOND INNINGS ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to start second innings.",
-// // //       );
-// // //     } finally {
-// // //       setSaving(false);
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      COMPLETE MATCH
-// // //   ======================================================= */
-
-// // //   const completeMatch = async () => {
-// // //     if (!canUpdate) {
-// // //       setError("You do not have permission.");
-// // //       return;
-// // //     }
-
-// // //     if (!matchId || !selectedMatch) {
-// // //       setError("Please select a match.");
-// // //       return;
-// // //     }
-
-// // //     try {
-// // //       setSaving(true);
-// // //       setError("");
-
-// // //       let result;
-// // //       if (superOverActive) {
-// // //         const firstSuperRuns = Number(superOverFirstRuns ?? 0);
-// // //         const secondSuperRuns = Number(score.runs || 0);
-// // //         if (firstSuperRuns === secondSuperRuns) {
-// // //           result = {
-// // //             winner: null,
-// // //             winnerTeam: null,
-// // //             result: "Super Over Tied — another Super Over is required",
-// // //             firstInningsScore: Number(
-// // //               selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-// // //             ),
-// // //             secondInningsScore: Number(
-// // //               selectedMatch?.team2Score ?? score.runs ?? 0,
-// // //             ),
-// // //             resultType: "SUPER_OVER_TIED",
-// // //           };
-// // //         } else {
-// // //           // The team batting first alternates for each new Super Over pair.
-// // //           const superOverPairIndex = Math.floor(
-// // //             (superOverInningsNumber - 3) / 2,
-// // //           );
-// // //           const firstBattingTeam = superOverPairIndex % 2 === 0 ? 1 : 2;
-// // //           const secondBattingTeam = 3 - firstBattingTeam;
-// // //           const winnerTeam =
-// // //             firstSuperRuns > secondSuperRuns
-// // //               ? firstBattingTeam
-// // //               : secondBattingTeam;
-// // //           const winner = getTeamName(selectedMatch, winnerTeam);
-// // //           result = {
-// // //             winner,
-// // //             winnerTeam,
-// // //             result: `${winner} won the Super Over`,
-// // //             firstInningsScore: Number(
-// // //               selectedMatch?.team1Score ?? firstInningsRuns ?? 0,
-// // //             ),
-// // //             secondInningsScore: Number(selectedMatch?.team2Score ?? 0),
-// // //             resultType: "SUPER_OVER_WIN",
-// // //           };
-// // //         }
-// // //       } else {
-// // //         result = getFinalMatchResult(
-// // //           Number(score.runs || 0),
-// // //           Number(score.wickets || 0),
-// // //         );
-// // //       }
-
-// // //       await matchAPI.update(
-// // //         matchId,
-// // //         buildMatchUpdatePayload(selectedMatch, {
-// // //           status: "COMPLETED",
-// // //           team1Score: superOverActive
-// // //             ? selectedMatch?.team1Score
-// // //             : result.firstInningsScore,
-// // //           team2Score: superOverActive
-// // //             ? selectedMatch?.team2Score
-// // //             : result.secondInningsScore,
-// // //           result: result.result,
-// // //         }),
-// // //       );
-
-// // //       setMatchResult(result);
-// // //       setMatchCompleted(true);
-// // //       setInningsCompleted(true);
-
-// // //       setSelectedMatch((previous) => ({
-// // //         ...previous,
-// // //         status: "COMPLETED",
-// // //         team1Score: superOverActive
-// // //           ? previous.team1Score
-// // //           : result.firstInningsScore,
-// // //         team2Score: superOverActive
-// // //           ? previous.team2Score
-// // //           : result.secondInningsScore,
-// // //         result: result.result,
-// // //         winner: result.winner,
-// // //       }));
-
-// // //       setLastAction(result.result);
-
-// // //       await loadMatches();
-// // //     } catch (err) {
-// // //       console.error("COMPLETE MATCH ERROR:", err);
-
-// // //       setError(
-// // //         err?.response?.data?.message ||
-// // //           err?.message ||
-// // //           "Unable to complete match.",
-// // //       );
-// // //     } finally {
-// // //       setSaving(false);
-// // //     }
-// // //   };
-
-// // //   /* =======================================================
-// // //      EXCEPTION PREVIEW
-// // //   ======================================================= */
-
-// // //   const getExceptionPreview = () => {
-// // //     let totalRuns = 0;
-// // //     let batsmanRuns = 0;
-// // //     let label = "";
-// // //     let legal = true;
-
-// // //     if (exceptionType === "NO_BALL") {
-// // //       batsmanRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = 1 + batsmanRuns;
-
-// // //       legal = false;
-
-// // //       if (exceptionWicket) {
-// // //         label = "NB + W";
-// // //       } else if (batsmanRuns > 0) {
-// // //         label = `NB + ${batsmanRuns}`;
-// // //       } else {
-// // //         label = "NB";
-// // //       }
-// // //     }
-
-// // //     if (exceptionType === "WIDE") {
-// // //       const additionalWideRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = 1 + additionalWideRuns;
-
-// // //       batsmanRuns = 0;
-
-// // //       legal = false;
-
-// // //       if (exceptionWicket) {
-// // //         label = "WD + W";
-// // //       } else if (additionalWideRuns > 0) {
-// // //         label = `WD + ${additionalWideRuns}`;
-// // //       } else {
-// // //         label = "WD";
-// // //       }
-// // //     }
-
-// // //     if (exceptionType === "LEGAL_WICKET") {
-// // //       batsmanRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = batsmanRuns;
-
-// // //       legal = true;
-
-// // //       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
-// // //     }
-
-// // //     if (exceptionType === "RUN_OUT") {
-// // //       batsmanRuns = Number(exceptionRuns || 0);
-
-// // //       totalRuns = batsmanRuns;
-
-// // //       legal = true;
-
-// // //       label = batsmanRuns > 0 ? `${batsmanRuns} + W` : "W";
-// // //     }
-
-// // //     return {
-// // //       totalRuns,
-// // //       batsmanRuns,
-// // //       label,
-// // //       legal,
-// // //       wicket: exceptionWicket || exceptionType === "RUN_OUT",
-// // //     };
-// // //   };
-
-// // //   const exceptionPreview = getExceptionPreview();
-
-// // //   /* =======================================================
-// // //      RENDER
-// // //   ======================================================= */
-
-// // //   return (
-// // //     <div className="scoreboard-page">
-// // //       {/* ===================================================
-// // //           TOP HEADER
-// // //       =================================================== */}
-
-// // //       <header className="scoreboard-header">
-// // //         <div className="header-left">
-// // //           <button
-// // //             className="back-button"
-// // //             onClick={() => navigate("/dashboard")}
-// // //           >
-// // //             <ArrowLeft size={18} />
-// // //             Dashboard
-// // //           </button>
-
-// // //           <div className="page-brand">
-// // //             <div className="brand-icon">
-// // //               <Trophy size={21} />
-// // //             </div>
-
-// // //             <div>
-// // //               <h1>Live Scoreboard</h1>
-// // //               <p>Cricket Command Center</p>
-// // //             </div>
-// // //           </div>
-// // //         </div>
-
-// // //         <div className="header-right">
-// // //           <div className="role-badge">
-// // //             <ShieldAlert size={15} />
-// // //             {getStoredRole() || "VIEWER"}
-// // //           </div>
-// // //         </div>
-// // //       </header>
-
-// // //       {/* ===================================================
-// // //           MAIN
-// // //       =================================================== */}
-
-// // //       <main className="scoreboard-content">
-// // //         {/* ERROR */}
-
-// // //         {error && (
-// // //           <div className="error-banner">
-// // //             <ShieldAlert size={19} />
-
-// // //             <span>{error}</span>
-
-// // //             <button onClick={() => setError("")}>
-// // //               <X size={17} />
-// // //             </button>
-// // //           </div>
-// // //         )}
-
-// // //         {/* =================================================
-// // //             MATCH SELECTOR
-// // //         ================================================= */}
-
-// // //         <section className="match-selector-card">
-// // //           <div className="section-heading">
-// // //             <div>
-// // //               <span className="eyebrow">MATCH CENTER</span>
-
-// // //               <h2>Select Match</h2>
-
-// // //               <p>Choose a scheduled or live match to manage its scoreboard.</p>
-// // //             </div>
-
-// // //             <div className="live-indicator">
-// // //               <span />
-// // //               LIVE SCORING
-// // //             </div>
-// // //           </div>
-
-// // //           <div className="match-select-wrapper">
-// // //             <select
-// // //               value={selectedTournamentId}
-// // //               onChange={(event) => setSelectedTournamentId(event.target.value)}
-// // //             >
-// // //               <option value="">Select a tournament...</option>
-
-// // //               {tournaments.map((tournament) => (
-// // //                 <option key={tournament.id} value={tournament.id}>
-// // //                   {getTournamentName(tournament)}
-// // //                 </option>
-// // //               ))}
-// // //             </select>
-
-// // //             <ChevronDown size={18} />
-// // //           </div>
-
-// // //           <div className="match-select-wrapper">
-// // //             <select
-// // //               value={matchId}
-// // //               onChange={handleMatchSelect}
-// // //               disabled={!selectedTournamentId || loading}
-// // //             >
-// // //               <option value="">
-// // //                 {!selectedTournamentId
-// // //                   ? "Select tournament first"
-// // //                   : loading
-// // //                     ? "Loading matches..."
-// // //                     : "Select a match..."}
-// // //               </option>
-
-// // //               {selectedTournamentId &&
-// // //                 matches.map((match) => (
-// // //                   <option key={getMatchId(match)} value={getMatchId(match)}>
-// // //                     {getMatchName(match)}{" "}
-// // //                     {getMatchStatus(match) ? `— ${getMatchStatus(match)}` : ""}
-// // //                   </option>
-// // //                 ))}
-// // //             </select>
-
-// // //             <ChevronDown size={18} />
-// // //           </div>
-
-// // //           {!selectedTournamentId && (
-// // //             <div className="selection-required-message">
-// // //               <Trophy size={18} />
-
-// // //               <div>
-// // //                 <strong>Select a tournament first</strong>
-// // //                 <span>Choose a tournament to load its matches.</span>
-// // //               </div>
-// // //             </div>
-// // //           )}
-
-// // //           {selectedTournamentId && matches.length === 0 && !loading && (
-// // //             <p>No matches have been created for this tournament.</p>
-// // //           )}
-// // //         </section>
-
-// // //         {/* =================================================
-// // //             NO MATCH
-// // //         ================================================= */}
-
-// // //         {!selectedMatch && (
-// // //           <section className="empty-scoreboard-card">
-// // //             <div className="empty-icon">
-// // //               <CircleDot size={40} />
-// // //             </div>
-
-// // //             <h2>No Match Selected</h2>
-
-// // //             <p>Select a match above to open the live scoring center.</p>
-// // //           </section>
-// // //         )}
-
-// // //         {/* =================================================
-// // //             START MATCH
-// // //         ================================================= */}
-
-// // //         {selectedMatch &&
-// // //           !matchCompleted &&
-// // //           getMatchStatus(selectedMatch) !== "LIVE" &&
-// // //           !score.runs &&
-// // //           !inningsCompleted && (
-// // //             <section className="start-match-card">
-// // //               <div className="start-match-icon">
-// // //                 <Play size={30} />
-// // //               </div>
-
-// // //               <div className="start-match-content">
-// // //                 <span className="eyebrow">MATCH READY</span>
-
-// // //                 <h2>
-// // //                   {getTeamName(selectedMatch, 1)}
-// // //                   <span> vs </span>
-// // //                   {getTeamName(selectedMatch, 2)}
-// // //                 </h2>
-
-// // //                 <p>Start the match to begin live scoring.</p>
-// // //               </div>
-
-// // //               {canUpdate && (
-// // //                 <button
-// // //                   className="primary-action-button"
-// // //                   onClick={handleStartMatch}
-// // //                   disabled={saving}
-// // //                 >
-// // //                   <Play size={17} />
-// // //                   Start Match
-// // //                 </button>
-// // //               )}
-// // //             </section>
-// // //           )}
-
-// // //         {/* =================================================
-// // //             LIVE / COMPLETED SCORECARD
-// // //         ================================================= */}
-
-// // //         {selectedMatch &&
-// // //           (getMatchStatus(selectedMatch) === "LIVE" ||
-// // //             getMatchStatus(selectedMatch) === "COMPLETED" ||
-// // //             score.runs > 0 ||
-// // //             inningsCompleted ||
-// // //             matchCompleted) && (
-// // //             <>
-// // //               {/* =================================================
-// // //                   MATCH COMPLETED RESULT
-// // //               ================================================= */}
-
-// // //               {matchCompleted && (
-// // //                 <section className="completed-result-banner">
-// // //                   <div className="completed-result-icon">
-// // //                     <Trophy size={28} />
-// // //                   </div>
-
-// // //                   <div className="completed-result-content">
-// // //                     <span className="completed-result-label">
-// // //                       MATCH COMPLETED
-// // //                     </span>
-
-// // //                     <h2>{matchResult?.winner || "Match Tied"}</h2>
-
-// // //                     <p>{matchResult?.result || "Match completed"}</p>
-// // //                   </div>
-
-// // //                   <button
-// // //                     className="secondary-action-button"
-// // //                     onClick={handleAnotherMatch}
-// // //                   >
-// // //                     <RotateCcw size={16} />
-// // //                     Another Match
-// // //                   </button>
-// // //                 </section>
-// // //               )}
-
-// // //               {matchCompleted &&
-// // //                 matchResult?.resultType === "TIED" &&
-// // //                 !superOverActive && (
-// // //                   <section className="match-controls-card">
-// // //                     <p>
-// // //                       The match is tied. Start a Super Over to decide the
-// // //                       winner.
-// // //                     </p>
-// // //                     <button
-// // //                       className="primary-action-button"
-// // //                       onClick={startSuperOver}
-// // //                       disabled={saving}
-// // //                     >
-// // //                       <Zap size={16} /> Start Super Over
-// // //                     </button>
-// // //                   </section>
-// // //                 )}
-
-// // //               {matchCompleted &&
-// // //                 matchResult?.resultType === "SUPER_OVER_TIED" && (
-// // //                   <section className="match-controls-card">
-// // //                     <p>
-// // //                       The Super Over is tied. Start another Super Over to decide
-// // //                       the winner.
-// // //                     </p>
-// // //                     <button
-// // //                       className="primary-action-button"
-// // //                       onClick={startSuperOver}
-// // //                       disabled={saving}
-// // //                     >
-// // //                       <Zap size={16} /> Start Another Super Over
-// // //                     </button>
-// // //                   </section>
-// // //                 )}
-
-// // //               {matchCompleted && matchResult && (
-// // //                 <section className="final-score-card">
-// // //                   <div className="final-score-team">
-// // //                     <span>{getTeamName(selectedMatch, 1)}</span>
-
-// // //                     <strong>{matchResult.firstInningsScore ?? "—"}</strong>
-// // //                   </div>
-
-// // //                   <div className="final-score-vs">VS</div>
-
-// // //                   <div className="final-score-team">
-// // //                     <span>{getTeamName(selectedMatch, 2)}</span>
-
-// // //                     <strong>{matchResult.secondInningsScore ?? "—"}</strong>
-// // //                   </div>
-// // //                 </section>
-// // //               )}
-
-// // //               {/* SCORE HERO */}
-
-// // //               <section className="score-hero">
-// // //                 <div className="score-hero-top">
-// // //                   <div>
-// // //                     <span className="eyebrow">
-// // //                       {superOverActive ? "SUPER OVER · " : ""}
-// // //                       {score.teamName || getTeamName(selectedMatch, 1)}
-// // //                     </span>
-
-// // //                     <h2>
-// // //                       {score.runs}
-// // //                       <span>/</span>
-// // //                       {score.wickets}
-// // //                     </h2>
-
-// // //                     <p>{score.overs} overs</p>
-// // //                   </div>
-
-// // //                   <div className="target-box">
-// // //                     <span>TARGET</span>
-
-// // //                     <strong>{score.target || "—"}</strong>
-// // //                   </div>
-// // //                 </div>
-
-// // //                 <div className="score-meta">
-// // //                   <div>
-// // //                     <Clock3 size={15} />
-// // //                     {score.overs} Overs
-// // //                   </div>
-
-// // //                   <div>
-// // //                     <Zap size={15} />
-// // //                     {score.balls} Legal Balls
-// // //                   </div>
-
-// // //                   <div>
-// // //                     <Flag size={15} />
-// // //                     {score.wickets} Wickets
-// // //                   </div>
-// // //                 </div>
-// // //               </section>
-
-// // //               {/* LAST ACTION */}
-
-// // //               {lastAction && (
-// // //                 <div className="last-action">
-// // //                   <Zap size={17} />
-
-// // //                   <span>{lastAction}</span>
-// // //                 </div>
-// // //               )}
-
-// // //               {/* =================================================
-// // //                   NEW BOWLER
-// // //               ================================================= */}
-
-// // //               {bowlerChangeRequired && (
-// // //                 <section className="new-bowler-card">
-// // //                   <div className="new-bowler-icon">
-// // //                     <Users size={23} />
-// // //                   </div>
-
-// // //                   <div className="new-bowler-text">
-// // //                     <span className="eyebrow">OVER COMPLETED</span>
-
-// // //                     <h3>Enter New Bowler</h3>
-
-// // //                     <p>The next legal delivery requires a new bowler.</p>
-// // //                   </div>
-
-// // //                   <div className="new-bowler-form">
-// // //                     <select
-// // //                       value={nextBowlerName}
-// // //                       onChange={(e) => setNextBowlerName(e.target.value)}
-// // //                       disabled={
-// // //                         playersLoading || bowlingTeamPlayers.length === 0
-// // //                       }
-// // //                     >
-// // //                       <option value="">
-// // //                         {playersLoading
-// // //                           ? "Loading bowlers..."
-// // //                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
-// // //                       </option>
-// // //                       {bowlingTeamPlayers.map((player) => (
-// // //                         <option key={player.id} value={player.name}>
-// // //                           {player.name}
-// // //                         </option>
-// // //                       ))}
-// // //                     </select>
-
-// // //                     <button onClick={changeBowler} disabled={saving}>
-// // //                       Save Bowler
-// // //                     </button>
-// // //                   </div>
-// // //                 </section>
-// // //               )}
-
-// // //               {/* =================================================
-// // //                   PLAYERS
-// // //               ================================================= */}
-
-// // //               <section className="players-grid">
-// // //                 {/* STRIKER */}
-
-// // //                 <div className="player-card striker-card">
-// // //                   <div className="player-card-header">
-// // //                     <span className="player-role">STRIKER</span>
-
-// // //                     <div className="batting-dot" />
-// // //                   </div>
-
-// // //                   <div className="player-name">
-// // //                     <User size={18} />
-
-// // //                     <select
-// // //                       value={strikerName}
-// // //                       onChange={(e) => setStrikerName(e.target.value)}
-// // //                       disabled={!canUpdate || matchCompleted || playersLoading}
-// // //                     >
-// // //                       <option value="">
-// // //                         {playersLoading
-// // //                           ? "Loading players..."
-// // //                           : `Select striker (${battingTeamNameForPlayers || "batting team"})`}
-// // //                       </option>
-// // //                       {battingTeamPlayers.map((player) => (
-// // //                         <option key={player.id} value={player.name}>
-// // //                           {player.name}
-// // //                         </option>
-// // //                       ))}
-// // //                     </select>
-// // //                   </div>
-
-// // //                   <div className="player-stat">
-// // //                     <strong>{score.striker?.runs || 0}</strong>
-
-// // //                     <span>({score.striker?.balls || 0})</span>
-// // //                   </div>
-
-// // //                   <div className="player-mini-stats">
-// // //                     <span>
-// // //                       4s <strong>{score.striker?.fours || 0}</strong>
-// // //                     </span>
-
-// // //                     <span>
-// // //                       6s <strong>{score.striker?.sixes || 0}</strong>
-// // //                     </span>
-// // //                   </div>
-// // //                 </div>
-
-// // //                 {/* NON STRIKER */}
-
-// // //                 <div className="player-card">
-// // //                   <div className="player-card-header">
-// // //                     <span className="player-role">NON-STRIKER</span>
-// // //                   </div>
-
-// // //                   <div className="player-name">
-// // //                     <User size={18} />
-
-// // //                     <select
-// // //                       value={nonStrikerName}
-// // //                       onChange={(e) => setNonStrikerName(e.target.value)}
-// // //                       disabled={!canUpdate || matchCompleted || playersLoading}
-// // //                     >
-// // //                       <option value="">
-// // //                         {playersLoading
-// // //                           ? "Loading players..."
-// // //                           : `Select non-striker (${battingTeamNameForPlayers || "batting team"})`}
-// // //                       </option>
-// // //                       {battingTeamPlayers
-// // //                         .filter((player) => player.name !== strikerName)
-// // //                         .map((player) => (
-// // //                           <option key={player.id} value={player.name}>
-// // //                             {player.name}
-// // //                           </option>
-// // //                         ))}
-// // //                     </select>
-// // //                   </div>
-
-// // //                   <div className="player-stat">
-// // //                     <strong>{score.nonStriker?.runs || 0}</strong>
-
-// // //                     <span>({score.nonStriker?.balls || 0})</span>
-// // //                   </div>
-
-// // //                   <div className="player-mini-stats">
-// // //                     <span>
-// // //                       4s <strong>{score.nonStriker?.fours || 0}</strong>
-// // //                     </span>
-
-// // //                     <span>
-// // //                       6s <strong>{score.nonStriker?.sixes || 0}</strong>
-// // //                     </span>
-// // //                   </div>
-// // //                 </div>
-
-// // //                 {/* BOWLER */}
-
-// // //                 <div className="player-card bowler-card">
-// // //                   <div className="player-card-header">
-// // //                     <span className="player-role">BOWLER</span>
-// // //                   </div>
-
-// // //                   <div className="player-name">
-// // //                     <User size={18} />
-
-// // //                     <select
-// // //                       value={bowlerName}
-// // //                       onChange={(e) => setBowlerName(e.target.value)}
-// // //                       disabled={!canUpdate || matchCompleted || playersLoading}
-// // //                     >
-// // //                       <option value="">
-// // //                         {playersLoading
-// // //                           ? "Loading bowlers..."
-// // //                           : `Select bowler (${bowlingTeamNameForPlayers || "bowling team"})`}
-// // //                       </option>
-// // //                       {bowlingTeamPlayers.map((player) => (
-// // //                         <option key={player.id} value={player.name}>
-// // //                           {player.name}
-// // //                         </option>
-// // //                       ))}
-// // //                     </select>
-// // //                   </div>
-
-// // //                   <div className="bowler-stat-line">
-// // //                     <strong>{score.bowler?.runs || 0}</strong>
-
-// // //                     <span>runs</span>
-
-// // //                     <strong>{score.bowler?.wickets || 0}</strong>
-
-// // //                     <span>wickets</span>
-// // //                   </div>
-
-// // //                   <div className="bowler-final-overs">
-// // //                     <strong>{formatOvers(score.bowler?.balls || 0)}</strong>
-
-// // //                     <span>overs</span>
-// // //                   </div>
-// // //                 </div>
-// // //               </section>
-
-// // //               {/* =================================================
-// // //                   SCORING
-// // //               ================================================= */}
-
-// // //               {canUpdate && !matchCompleted && (
-// // //                 <section className="scoring-card">
-// // //                   <div className="scoring-header">
-// // //                     <div>
-// // //                       <span className="eyebrow">LIVE SCORING</span>
-
-// // //                       <h3>Record Delivery</h3>
-// // //                     </div>
-
-// // //                     <div className="selected-run">
-// // //                       Selected <strong>{selectedRuns}</strong>
-// // //                     </div>
-// // //                   </div>
-
-// // //                   {/* RUNS */}
-
-// // //                   <div className="run-buttons">
-// // //                     <button onClick={handleDotBall} className="run-button dot">
-// // //                       0
-// // //                     </button>
-
-// // //                     {[1, 2, 3, 4, 6].map((run) => (
-// // //                       <button
-// // //                         key={run}
-// // //                         onClick={() => handleRuns(run)}
-// // //                         className={`run-button ${
-// // //                           run === 4 ? "four" : run === 6 ? "six" : ""
-// // //                         }`}
-// // //                       >
-// // //                         {run}
-// // //                       </button>
-// // //                     ))}
-// // //                   </div>
-
-// // //                   {/* SIMPLE SPECIALS */}
-
-// // //                   <div className="special-buttons">
-// // //                     <button
-// // //                       className="special-button wide"
-// // //                       onClick={handleWide}
-// // //                     >
-// // //                       WD
-// // //                     </button>
-
-// // //                     <button
-// // //                       className="special-button no-ball"
-// // //                       onClick={handleNoBall}
-// // //                     >
-// // //                       NB
-// // //                     </button>
-
-// // //                     <button
-// // //                       className="special-button wicket"
-// // //                       onClick={handleWicket}
-// // //                     >
-// // //                       WICKET
-// // //                     </button>
-// // //                   </div>
-
-// // //                   {/* =================================================
-// // //                       MANUAL EXCEPTION
-// // //                   ================================================= */}
-
-// // //                   <div className="manual-exception-wrapper">
-// // //                     <button
-// // //                       className="manual-exception-toggle"
-// // //                       onClick={() => setShowExceptionPanel((prev) => !prev)}
-// // //                     >
-// // //                       <ShieldAlert size={18} />
-
-// // //                       <span>Manual Exception Scoring</span>
-
-// // //                       <ChevronDown
-// // //                         size={18}
-// // //                         className={showExceptionPanel ? "rotate" : ""}
-// // //                       />
-// // //                     </button>
-
-// // //                     {showExceptionPanel && (
-// // //                       <div className="manual-exception-panel">
-// // //                         <div className="exception-header">
-// // //                           <div>
-// // //                             <span className="eyebrow">ADVANCED SCORING</span>
-
-// // //                             <h4>Manual Exception</h4>
-
-// // //                             <p>
-// // //                               Record unusual delivery combinations manually.
-// // //                             </p>
-// // //                           </div>
-// // //                         </div>
-
-// // //                         {/* QUICK OPTIONS */}
-
-// // //                         <div className="exception-section">
-// // //                           <label>QUICK EXCEPTIONS</label>
-
-// // //                           <div className="exception-quick-grid">
-// // //                             <button
-// // //                               onClick={() => applyQuickException("NB_W")}
-// // //                               className="quick-exception danger"
-// // //                             >
-// // //                               NB + W
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("NB_4")}
-// // //                               className="quick-exception"
-// // //                             >
-// // //                               NB + 4
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("NB_6")}
-// // //                               className="quick-exception"
-// // //                             >
-// // //                               NB + 6
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("WD_W")}
-// // //                               className="quick-exception danger"
-// // //                             >
-// // //                               WD + W
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("WD_4")}
-// // //                               className="quick-exception"
-// // //                             >
-// // //                               WD + 4
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("WD_6")}
-// // //                               className="quick-exception"
-// // //                             >
-// // //                               WD + 6
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("1_W")}
-// // //                               className="quick-exception runout"
-// // //                             >
-// // //                               1 + W
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("2_W")}
-// // //                               className="quick-exception runout"
-// // //                             >
-// // //                               2 + W
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("3_W")}
-// // //                               className="quick-exception runout"
-// // //                             >
-// // //                               3 + W
-// // //                             </button>
-
-// // //                             <button
-// // //                               onClick={() => applyQuickException("W")}
-// // //                               className="quick-exception danger"
-// // //                             >
-// // //                               WICKET
-// // //                             </button>
-// // //                           </div>
-// // //                         </div>
-
-// // //                         {/* CUSTOM */}
-
-// // //                         <div className="exception-section">
-// // //                           <label>CUSTOM DELIVERY</label>
-
-// // //                           <div className="exception-input-grid">
-// // //                             <div className="exception-field">
-// // //                               <span>Delivery Type</span>
-
-// // //                               <select
-// // //                                 value={exceptionType}
-// // //                                 onChange={(e) =>
-// // //                                   setExceptionType(e.target.value)
-// // //                                 }
-// // //                               >
-// // //                                 <option value="NO_BALL">No Ball</option>
-
-// // //                                 <option value="WIDE">Wide</option>
-
-// // //                                 <option value="LEGAL_WICKET">
-// // //                                   Legal Ball + Wicket
-// // //                                 </option>
-
-// // //                                 <option value="RUN_OUT">Run Out</option>
-// // //                               </select>
-// // //                             </div>
-
-// // //                             <div className="exception-field">
-// // //                               <span>
-// // //                                 {exceptionType === "WIDE"
-// // //                                   ? "Additional Wide Runs"
-// // //                                   : "Batsman Runs"}
-// // //                               </span>
-
-// // //                               <input
-// // //                                 type="number"
-// // //                                 min="0"
-// // //                                 max="6"
-// // //                                 value={exceptionRuns}
-// // //                                 onChange={(e) =>
-// // //                                   setExceptionRuns(Number(e.target.value))
-// // //                                 }
-// // //                               />
-// // //                             </div>
-// // //                           </div>
-
-// // //                           {exceptionType !== "RUN_OUT" && (
-// // //                             <label className="exception-checkbox">
-// // //                               <input
-// // //                                 type="checkbox"
-// // //                                 checked={exceptionWicket}
-// // //                                 onChange={(e) =>
-// // //                                   setExceptionWicket(e.target.checked)
-// // //                                 }
-// // //                               />
-
-// // //                               <span>Wicket on this delivery</span>
-// // //                             </label>
-// // //                           )}
-
-// // //                           {(exceptionWicket || exceptionType === "RUN_OUT") && (
-// // //                             <div className="exception-field wicket-type-field">
-// // //                               <span>Wicket Type</span>
-
-// // //                               <select
-// // //                                 value={exceptionWicketType}
-// // //                                 onChange={(e) =>
-// // //                                   setExceptionWicketType(e.target.value)
-// // //                                 }
-// // //                               >
-// // //                                 <option value="RUN_OUT">Run Out</option>
-
-// // //                                 <option value="STUMPED">Stumped</option>
-
-// // //                                 <option value="CAUGHT">Caught</option>
-
-// // //                                 <option value="BOWLED">Bowled</option>
-
-// // //                                 <option value="LBW">LBW</option>
-
-// // //                                 <option value="HIT_WICKET">Hit Wicket</option>
-
-// // //                                 <option value="OTHER">Other</option>
-// // //                               </select>
-// // //                             </div>
-// // //                           )}
-
-// // //                           <div className="exception-field">
-// // //                             <span>Description</span>
-
-// // //                             <input
-// // //                               type="text"
-// // //                               value={exceptionDescription}
-// // //                               onChange={(e) =>
-// // //                                 setExceptionDescription(e.target.value)
-// // //                               }
-// // //                               placeholder="Optional note..."
-// // //                             />
-// // //                           </div>
-// // //                         </div>
-
-// // //                         {/* PREVIEW */}
-
-// // //                         <div className="exception-preview">
-// // //                           <div>
-// // //                             <span>BALL DISPLAY</span>
-
-// // //                             <strong>{exceptionPreview.label}</strong>
-// // //                           </div>
-
-// // //                           <div>
-// // //                             <span>TEAM RUNS</span>
-
-// // //                             <strong>+{exceptionPreview.totalRuns}</strong>
-// // //                           </div>
-
-// // //                           <div>
-// // //                             <span>BATSMAN RUNS</span>
-
-// // //                             <strong>+{exceptionPreview.batsmanRuns}</strong>
-// // //                           </div>
-
-// // //                           <div>
-// // //                             <span>BALL</span>
-
-// // //                             <strong>
-// // //                               {exceptionPreview.legal ? "LEGAL" : "ILLEGAL"}
-// // //                             </strong>
-// // //                           </div>
-// // //                         </div>
-
-// // //                         <button
-// // //                           className="record-exception-button"
-// // //                           onClick={recordManualException}
-// // //                           disabled={saving}
-// // //                         >
-// // //                           <Save size={17} />
-// // //                           Record Exception
-// // //                         </button>
-// // //                       </div>
-// // //                     )}
-// // //                   </div>
-// // //                 </section>
-// // //               )}
-
-// // //               {/* =================================================
-// // //                   HISTORY
-// // //               ================================================= */}
-
-// // //               <section className="history-card">
-// // //                 <div className="history-header">
-// // //                   <div>
-// // //                     <span className="eyebrow">DELIVERY HISTORY</span>
-
-// // //                     <h3>Recent Balls</h3>
-// // //                   </div>
-
-// // //                   <History size={20} />
-// // //                 </div>
-
-// // //                 {history.length === 0 ? (
-// // //                   <div className="empty-history">No deliveries recorded.</div>
-// // //                 ) : (
-// // //                   <div className="history-list">
-// // //                     {history
-// // //                       .slice(-12)
-// // //                       .reverse()
-// // //                       .map((ball) => (
-// // //                         <div key={ball.id} className="history-row">
-// // //                           <div className="history-ball">{ball.label}</div>
-
-// // //                           <div className="history-info">
-// // //                             <strong>{ball.striker || "Striker"}</strong>
-
-// // //                             <span>{ball.timestamp}</span>
-// // //                           </div>
-
-// // //                           <div className="history-runs">+{ball.teamRuns}</div>
-// // //                         </div>
-// // //                       ))}
-// // //                   </div>
-// // //                 )}
-
-// // //                 {canUpdate && !matchCompleted && history.length > 0 && (
-// // //                   <button
-// // //                     className="undo-button"
-// // //                     onClick={undoLastBall}
-// // //                     disabled={saving}
-// // //                   >
-// // //                     <RotateCcw size={16} />
-// // //                     Undo Last Ball
-// // //                   </button>
-// // //                 )}
-// // //               </section>
-
-// // //               {/* =================================================
-// // //                   INNINGS CONTROLS
-// // //               ================================================= */}
-
-// // //               {canUpdate && !matchCompleted && (
-// // //                 <section className="match-controls-card">
-// // //                   <button
-// // //                     className="secondary-action-button"
-// // //                     onClick={endFirstInnings}
-// // //                     disabled={saving || inningsCompleted}
-// // //                   >
-// // //                     <Flag size={16} />
-// // //                     {superOverActive
-// // //                       ? `End Super Over Innings ${superOverInningsNumber % 2 === 1 ? "1" : "2"}`
-// // //                       : "End First Innings"}
-// // //                   </button>
-
-// // //                   {inningsCompleted && !matchCompleted && (
-// // //                     <button
-// // //                       className="primary-action-button"
-// // //                       onClick={startSecondInnings}
-// // //                       disabled={saving}
-// // //                     >
-// // //                       <Play size={16} />
-// // //                       {superOverActive
-// // //                         ? "Start Super Over Innings 2"
-// // //                         : "Start Second Innings"}
-// // //                     </button>
-// // //                   )}
-
-// // //                   <button
-// // //                     className="complete-button"
-// // //                     onClick={completeMatch}
-// // //                     disabled={saving || matchCompleted}
-// // //                   >
-// // //                     <Trophy size={16} />
-// // //                     Complete Match
-// // //                   </button>
-// // //                 </section>
-// // //               )}
-// // //             </>
-// // //           )}
-// // //       </main>
-// // //       <MatchScorecard
-// // //         history={history}
-// // //         score={score}
-// // //         selectedMatch={selectedMatch}
-// // //         strikerName={strikerName}
-// // //         nonStrikerName={nonStrikerName}
-// // //       />
-
-// // //       {/* =================================================
-// // //                   CURRENT OVER
-// // //               ================================================= */}
-
-// // //       <section className="current-over-card">
-// // //         <div className="current-over-header">
-// // //           <div>
-// // //             <span className="eyebrow">BALL BY BALL</span>
-
-// // //             <h3>Current Over</h3>
-// // //           </div>
-
-// // //           <div className="over-number">
-// // //             Over{" "}
-// // //             {Math.floor(Number(score.balls || 0) / 6) +
-// // //               (Number(score.balls || 0) % 6 === 0 ? 0 : 1)}
-// // //           </div>
-// // //         </div>
-
-// // //         <div className="current-over-balls">
-// // //           {currentOverBalls.length === 0 && (
-// // //             <div className="empty-over">No deliveries recorded yet</div>
-// // //           )}
-
-// // //           {currentOverBalls.map((ball) => (
-// // //             <div
-// // //               key={ball.id}
-// // //               className={`ball-result ${
-// // //                 ball.wicket ? "ball-wicket" : ""
-// // //               } ${!ball.legalBall ? "ball-extra" : ""}`}
-// // //               title={ball.description || ball.label}
-// // //             >
-// // //               <strong>{ball.label}</strong>
-
-// // //               {ball.wicket && <span className="ball-wicket-mark">W</span>}
-// // //             </div>
-// // //           ))}
-// // //         </div>
-
-// // //         <div className="over-legend">
-// // //           <span>
-// // //             <i className="legend-dot legal" />
-// // //             Legal
-// // //           </span>
-
-// // //           <span>
-// // //             <i className="legend-dot extra" />
-// // //             Extra
-// // //           </span>
-
-// // //           <span>
-// // //             <i className="legend-dot wicket" />
-// // //             Wicket
-// // //           </span>
-// // //         </div>
-// // //       </section>
-
-// // //       {/* =====================================================
-// // //           LOADING
-// // //       ===================================================== */}
-
-// // //       {(loading || saving) && (
-// // //         <div className="loading-overlay">
-// // //           <div className="loading-card">
-// // //             <div className="loading-spinner" />
-
-// // //             <strong>
-// // //               {saving ? "Saving score..." : "Loading scoreboard..."}
-// // //             </strong>
-
-// // //             <span>Please wait</span>
-// // //           </div>
-// // //         </div>
-// // //       )}
-// // //       <style>{`
-// // // /* =========================================================
-// // //    CRICKET COMMAND CENTER
-// // //    PREMIUM SCOREBOARD UI
-// // // ========================================================= */
-
-// // // :root {
-// // //   --sb-bg: #070a10;
-// // //   --sb-bg-2: #0b1018;
-// // //   --sb-card: rgba(15, 21, 31, 0.88);
-// // //   --sb-card-2: rgba(20, 27, 39, 0.94);
-// // //   --sb-border: rgba(255, 255, 255, 0.09);
-// // //   --sb-border-light: rgba(255, 255, 255, 0.14);
-
-// // //   --sb-text: #f8fafc;
-// // //   --sb-muted: #8d99aa;
-// // //   --sb-soft: #b6c0cf;
-
-// // //   --sb-green: #22c55e;
-// // //   --sb-green-2: #16a34a;
-// // //   --sb-green-soft: rgba(34, 197, 94, 0.14);
-
-// // //   --sb-blue: #38bdf8;
-// // //   --sb-blue-soft: rgba(56, 189, 248, 0.14);
-
-// // //   --sb-yellow: #facc15;
-// // //   --sb-yellow-soft: rgba(250, 204, 21, 0.14);
-
-// // //   --sb-red: #ef4444;
-// // //   --sb-red-soft: rgba(239, 68, 68, 0.14);
-
-// // //   --sb-purple: #a78bfa;
-// // //   --sb-purple-soft: rgba(167, 139, 250, 0.14);
-
-// // //   --sb-shadow:
-// // //     0 25px 70px rgba(0, 0, 0, 0.38),
-// // //     0 5px 20px rgba(0, 0, 0, 0.2);
-
-// // //   --sb-radius: 22px;
-// // // }
-
-// // // /* =========================================
-// // //    MATCH SCORECARD
-// // // ========================================= */
-
-// // // .match-scorecard {
-// // //   width: 100%;
-// // //   margin-bottom: 24px;
-// // //   padding: 24px;
-// // //   background: linear-gradient(145deg, #17212b, #101820);
-// // //   border: 1px solid rgba(255, 255, 255, 0.08);
-// // //   border-radius: 18px;
-// // //   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-// // //   color: #f1f5f9;
-// // //   box-sizing: border-box;
-// // // }
-
-// // // /* =========================================
-// // //    CURRENT OVER CARD
-// // // ========================================= */
-
-// // // .current-over-card {
-// // //   width: 100%;
-// // //   margin: 22px 0;
-// // //   padding: 24px;
-// // //   background: linear-gradient(145deg, #17212b, #101820);
-// // //   border: 1px solid rgba(255, 255, 255, 0.09);
-// // //   border-radius: 18px;
-// // //   color: #f1f5f9;
-// // //   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-// // //   box-sizing: border-box;
-// // //   transition: border-color 0.25s ease,
-// // //               transform 0.25s ease;
-// // // }
-
-// // // .current-over-card:hover {
-// // //   border-color: rgba(34, 197, 94, 0.35);
-// // // }
-
-// // // .current-over-header {
-// // //   display: flex;
-// // //   justify-content: space-between;
-// // //   align-items: center;
-// // //   gap: 16px;
-// // //   margin-bottom: 24px;
-// // // }
-
-// // // .current-over-header .eyebrow {
-// // //   display: inline-block;
-// // //   margin-bottom: 7px;
-// // //   color: #22c55e;
-// // //   font-size: 11px;
-// // //   font-weight: 800;
-// // //   letter-spacing: 2px;
-// // //   text-transform: uppercase;
-// // // }
-
-// // // .current-over-header h3 {
-// // //   margin: 0;
-// // //   color: #ffffff;
-// // //   font-size: 23px;
-// // //   font-weight: 750;
-// // //   letter-spacing: -0.5px;
-// // // }
-
-// // // /* Over number badge */
-
-// // // .over-number {
-// // //   flex-shrink: 0;
-// // //   padding: 10px 16px;
-// // //   background: rgba(34, 197, 94, 0.12);
-// // //   border: 1px solid rgba(34, 197, 94, 0.3);
-// // //   border-radius: 10px;
-// // //   color: #4ade80;
-// // //   font-size: 13px;
-// // //   font-weight: 750;
-// // // }
-
-// // // /* =========================================
-// // //    BALL-BY-BALL RESULTS
-// // // ========================================= */
-
-// // // .current-over-balls {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   flex-wrap: wrap;
-// // //   gap: 14px;
-// // //   min-height: 68px;
-// // //   padding: 18px;
-// // //   background: rgba(0, 0, 0, 0.18);
-// // //   border: 1px solid rgba(255, 255, 255, 0.06);
-// // //   border-radius: 14px;
-// // // }
-
-// // // .ball-result {
-// // //   position: relative;
-// // //   display: flex;
-// // //   justify-content: center;
-// // //   align-items: center;
-// // //   width: 48px;
-// // //   height: 48px;
-// // //   flex-shrink: 0;
-// // //   background: #263544;
-// // //   border: 1px solid rgba(255, 255, 255, 0.12);
-// // //   border-radius: 50%;
-// // //   color: #f8fafc;
-// // //   font-size: 15px;
-// // //   font-weight: 800;
-// // //   box-sizing: border-box;
-// // //   transition: transform 0.2s ease,
-// // //               box-shadow 0.2s ease;
-// // // }
-
-// // // .ball-result:hover {
-// // //   transform: translateY(-3px);
-// // //   box-shadow: 0 5px 14px rgba(0, 0, 0, 0.25);
-// // // }
-
-// // // /* Wicket ball */
-
-// // // .ball-result.ball-wicket {
-// // //   background: #dc2626;
-// // //   border-color: #f87171;
-// // //   color: #ffffff;
-// // //   box-shadow: 0 0 12px rgba(239, 68, 68, 0.2);
-// // // }
-
-// // // /* Extra delivery */
-
-// // // .ball-result.ball-extra {
-// // //   border: 2px dashed #f59e0b;
-// // //   color: #fcd34d;
-// // // }
-
-// // // /* Wicket marker */
-
-// // // .ball-wicket-mark {
-// // //   position: absolute;
-// // //   top: -8px;
-// // //   right: -7px;
-// // //   display: flex;
-// // //   justify-content: center;
-// // //   align-items: center;
-// // //   width: 20px;
-// // //   height: 20px;
-// // //   background: #ffffff;
-// // //   border: 2px solid #dc2626;
-// // //   border-radius: 50%;
-// // //   color: #dc2626;
-// // //   font-size: 10px;
-// // //   font-weight: 900;
-// // // }
-
-// // // /* Empty over message */
-
-// // // .empty-over {
-// // //   width: 100%;
-// // //   padding: 12px 8px;
-// // //   color: #94a3b8;
-// // //   font-size: 13px;
-// // //   text-align: center;
-// // // }
-
-// // // /* =========================================
-// // //    OVER LEGEND
-// // // ========================================= */
-
-// // // .over-legend {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   flex-wrap: wrap;
-// // //   gap: 22px;
-// // //   margin-top: 20px;
-// // //   padding-top: 16px;
-// // //   border-top: 1px solid rgba(255, 255, 255, 0.08);
-// // // }
-
-// // // .over-legend span {
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 8px;
-// // //   color: #cbd5e1;
-// // //   font-size: 12px;
-// // //   font-weight: 600;
-// // // }
-
-// // // .legend-dot {
-// // //   display: inline-block;
-// // //   width: 9px;
-// // //   height: 9px;
-// // //   border-radius: 50%;
-// // // }
-
-// // // .legend-dot.legal {
-// // //   background: #22c55e;
-// // // }
-
-// // // .legend-dot.extra {
-// // //   background: #f59e0b;
-// // // }
-
-// // // .legend-dot.wicket {
-// // //   background: #ef4444;
-// // // }
-
-// // // /* =========================================
-// // //    RESPONSIVE DESIGN
-// // // ========================================= */
-
-// // // @media (max-width: 768px) {
-// // //   .current-over-card,
-// // //   .match-scorecard {
-// // //     padding: 18px;
-// // //     border-radius: 14px;
-// // //   }
-
-// // //   .current-over-header {
-// // //     margin-bottom: 18px;
-// // //   }
-
-// // //   .current-over-header h3 {
-// // //     font-size: 20px;
-// // //   }
-
-// // //   .current-over-balls {
-// // //     gap: 12px;
-// // //     padding: 14px;
-// // //   }
-
-// // //   .ball-result {
-// // //     width: 43px;
-// // //     height: 43px;
-// // //     font-size: 14px;
-// // //   }
-
-// // //   .over-legend {
-// // //     gap: 15px;
-// // //   }
-// // // }
-
-// // // @media (max-width: 480px) {
-// // //   .current-over-card,
-// // //   .match-scorecard {
-// // //     padding: 14px;
-// // //   }
-
-// // //   .current-over-header h3 {
-// // //     font-size: 18px;
-// // //   }
-
-// // //   .current-over-header .eyebrow {
-// // //     font-size: 10px;
-// // //     letter-spacing: 1.5px;
-// // //   }
-
-// // //   .over-number {
-// // //     padding: 8px 10px;
-// // //     font-size: 11px;
-// // //   }
-
-// // //   .current-over-balls {
-// // //     gap: 10px;
-// // //     padding: 12px;
-// // //   }
-
-// // //   .ball-result {
-// // //     width: 38px;
-// // //     height: 38px;
-// // //     font-size: 12px;
-// // //   }
-
-// // //   .ball-wicket-mark {
-// // //     width: 17px;
-// // //     height: 17px;
-// // //     top: -6px;
-// // //     right: -6px;
-// // //     font-size: 9px;
-// // //   }
-
-// // //   .over-legend {
-// // //     gap: 12px;
-// // //   }
-
-// // //   .over-legend span {
-// // //     gap: 6px;
-// // //     font-size: 11px;
-// // //   }
-// // // }
-
-// // // /* =========================================================
-// // //    PAGE
-// // // ========================================================= */
-
-// // // .scoreboard-page {
-// // //   min-height: 100vh;
-// // //   color: var(--sb-text);
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle at 8% 5%,
-// // //       rgba(34, 197, 94, 0.08),
-// // //       transparent 28%
-// // //     ),
-// // //     radial-gradient(
-// // //       circle at 92% 12%,
-// // //       rgba(56, 189, 248, 0.07),
-// // //       transparent 25%
-// // //     ),
-// // //     radial-gradient(
-// // //       circle at 50% 100%,
-// // //       rgba(167, 139, 250, 0.05),
-// // //       transparent 30%
-// // //     ),
-// // //     linear-gradient(
-// // //       135deg,
-// // //       #05070b 0%,
-// // //       #080d14 45%,
-// // //       #06090f 100%
-// // //     );
-
-// // //   position: relative;
-// // //   overflow-x: hidden;
-// // //   padding-bottom: 60px;
-
-// // //   font-family:
-// // //     Inter,
-// // //     ui-sans-serif,
-// // //     system-ui,
-// // //     -apple-system,
-// // //     BlinkMacSystemFont,
-// // //     "Segoe UI",
-// // //     sans-serif;
-// // // }
-
-// // // .scoreboard-page::before {
-// // //   content: "";
-// // //   position: fixed;
-// // //   inset: 0;
-// // //   pointer-events: none;
-// // //   opacity: 0.22;
-
-// // //   background-image:
-// // //     linear-gradient(
-// // //       rgba(255, 255, 255, 0.018) 1px,
-// // //       transparent 1px
-// // //     ),
-// // //     linear-gradient(
-// // //       90deg,
-// // //       rgba(255, 255, 255, 0.018) 1px,
-// // //       transparent 1px
-// // //     );
-
-// // //   background-size: 45px 45px;
-
-// // //   mask-image: linear-gradient(
-// // //     to bottom,
-// // //     black,
-// // //     transparent 85%
-// // //   );
-// // // }
-
-// // // /* =========================================================
-// // //    HEADER
-// // // ========================================================= */
-
-// // // .scoreboard-header {
-// // //   position: sticky;
-// // //   top: 0;
-// // //   z-index: 50;
-
-// // //   min-height: 82px;
-// // //   padding: 15px clamp(20px, 4vw, 55px);
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   justify-content: space-between;
-// // //   gap: 20px;
-
-// // //   background: rgba(6, 9, 14, 0.82);
-// // //   border-bottom: 1px solid var(--sb-border);
-
-// // //   backdrop-filter: blur(24px);
-// // //   -webkit-backdrop-filter: blur(24px);
-
-// // //   box-shadow:
-// // //     0 10px 35px rgba(0, 0, 0, 0.2);
-// // // }
-
-// // // .header-left {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 28px;
-// // //   min-width: 0;
-// // // }
-
-// // // .back-button {
-// // //   height: 42px;
-
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 9px;
-
-// // //   padding: 0 15px;
-
-// // //   color: #dbe4ef;
-// // //   background: rgba(255, 255, 255, 0.045);
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: 12px;
-
-// // //   font-size: 13px;
-// // //   font-weight: 700;
-
-// // //   cursor: pointer;
-
-// // //   transition:
-// // //     transform 0.2s ease,
-// // //     background 0.2s ease,
-// // //     border-color 0.2s ease;
-// // // }
-
-// // // .back-button:hover {
-// // //   transform: translateX(-2px);
-
-// // //   background: rgba(255, 255, 255, 0.08);
-// // //   border-color: var(--sb-border-light);
-// // // }
-
-// // // .page-brand {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 13px;
-// // // }
-
-// // // .brand-icon {
-// // //   width: 46px;
-// // //   height: 46px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   border-radius: 14px;
-
-// // //   color: #fff;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       #22c55e,
-// // //       #15803d
-// // //     );
-
-// // //   box-shadow:
-// // //     0 8px 30px rgba(34, 197, 94, 0.25),
-// // //     inset 0 1px 0 rgba(255, 255, 255, 0.2);
-// // // }
-
-// // // .page-brand h1 {
-// // //   margin: 0;
-
-// // //   font-size: clamp(18px, 2vw, 22px);
-// // //   line-height: 1.15;
-
-// // //   font-weight: 800;
-// // //   letter-spacing: -0.03em;
-// // // }
-
-// // // .page-brand p {
-// // //   margin: 5px 0 0;
-
-// // //   color: var(--sb-muted);
-
-// // //   font-size: 11px;
-// // //   font-weight: 700;
-// // //   letter-spacing: 0.13em;
-// // //   text-transform: uppercase;
-// // // }
-
-// // // .header-right {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 10px;
-// // // }
-
-// // // .role-badge {
-// // //   min-height: 37px;
-
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 8px;
-
-// // //   padding: 0 13px;
-
-// // //   border-radius: 999px;
-
-// // //   color: #dbeafe;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(56, 189, 248, 0.14),
-// // //       rgba(167, 139, 250, 0.1)
-// // //     );
-
-// // //   border: 1px solid rgba(125, 211, 252, 0.18);
-
-// // //   font-size: 11px;
-// // //   font-weight: 800;
-// // //   letter-spacing: 0.09em;
-// // // }
-
-// // // /* =========================================================
-// // //    MAIN
-// // // ========================================================= */
-
-// // // .scoreboard-content {
-// // //   position: relative;
-// // //   z-index: 2;
-
-// // //   width: min(1280px, calc(100% - 40px));
-
-// // //   margin: 30px auto 0;
-// // // }
-
-// // // /* =========================================================
-// // //    EYEBROW
-// // // ========================================================= */
-
-// // // .eyebrow {
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 7px;
-
-// // //   color: #7dd3fc;
-
-// // //   font-size: 10px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.17em;
-// // //   text-transform: uppercase;
-// // // }
-
-// // // /* =========================================================
-// // //    ERROR
-// // // ========================================================= */
-
-// // // .error-banner {
-// // //   min-height: 54px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 12px;
-
-// // //   margin-bottom: 20px;
-// // //   padding: 12px 16px;
-
-// // //   color: #fecaca;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(127, 29, 29, 0.4),
-// // //       rgba(69, 10, 10, 0.55)
-// // //     );
-
-// // //   border: 1px solid rgba(248, 113, 113, 0.2);
-// // //   border-radius: 15px;
-
-// // //   box-shadow:
-// // //     0 15px 35px rgba(127, 29, 29, 0.12);
-// // // }
-
-// // // .error-banner span {
-// // //   flex: 1;
-// // //   font-size: 13px;
-// // //   font-weight: 600;
-// // // }
-
-// // // .error-banner button {
-// // //   width: 32px;
-// // //   height: 32px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #fecaca;
-// // //   background: rgba(255, 255, 255, 0.06);
-
-// // //   border: 0;
-// // //   border-radius: 9px;
-
-// // //   cursor: pointer;
-// // // }
-
-// // // /* =========================================================
-// // //    MATCH SELECTOR
-// // // ========================================================= */
-
-// // // .match-selector-card {
-// // //   position: relative;
-// // //   overflow: hidden;
-
-// // //   padding: 28px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(18, 25, 37, 0.96),
-// // //       rgba(10, 15, 23, 0.96)
-// // //     );
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: var(--sb-radius);
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .match-selector-card::before {
-// // //   content: "";
-
-// // //   position: absolute;
-// // //   top: -100px;
-// // //   right: -80px;
-
-// // //   width: 260px;
-// // //   height: 260px;
-
-// // //   border-radius: 50%;
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle,
-// // //       rgba(34, 197, 94, 0.11),
-// // //       transparent 68%
-// // //     );
-
-// // //   pointer-events: none;
-// // // }
-
-// // // .section-heading {
-// // //   position: relative;
-// // //   z-index: 1;
-
-// // //   display: flex;
-// // //   align-items: flex-start;
-// // //   justify-content: space-between;
-// // //   gap: 20px;
-// // // }
-
-// // // .section-heading h2 {
-// // //   margin: 7px 0 6px;
-
-// // //   font-size: 25px;
-// // //   line-height: 1.15;
-
-// // //   letter-spacing: -0.04em;
-// // // }
-
-// // // .section-heading p {
-// // //   margin: 0;
-
-// // //   max-width: 600px;
-
-// // //   color: var(--sb-muted);
-
-// // //   font-size: 13px;
-// // //   line-height: 1.6;
-// // // }
-
-// // // .live-indicator {
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 8px;
-
-// // //   padding: 8px 11px;
-
-// // //   color: #86efac;
-
-// // //   background: var(--sb-green-soft);
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.18);
-// // //   border-radius: 999px;
-
-// // //   font-size: 10px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.12em;
-// // //   white-space: nowrap;
-// // // }
-
-// // // .live-indicator span {
-// // //   width: 7px;
-// // //   height: 7px;
-
-// // //   border-radius: 50%;
-
-// // //   background: var(--sb-green);
-
-// // //   box-shadow:
-// // //     0 0 0 4px rgba(34, 197, 94, 0.08),
-// // //     0 0 16px rgba(34, 197, 94, 0.7);
-
-// // //   animation: livePulse 1.8s infinite;
-// // // }
-
-// // // @keyframes livePulse {
-// // //   0%,
-// // //   100% {
-// // //     opacity: 1;
-// // //     transform: scale(1);
-// // //   }
-
-// // //   50% {
-// // //     opacity: 0.55;
-// // //     transform: scale(0.8);
-// // //   }
-// // // }
-
-// // // .match-select-wrapper {
-// // //   position: relative;
-// // //   margin-top: 24px;
-// // // }
-
-// // // .match-select-wrapper select {
-// // //   width: 100%;
-// // //   height: 56px;
-
-// // //   appearance: none;
-// // //   -webkit-appearance: none;
-
-// // //   padding: 0 52px 0 17px;
-
-// // //   color: #f8fafc;
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(255, 255, 255, 0.065),
-// // //       rgba(255, 255, 255, 0.025)
-// // //     );
-
-// // //   border: 1px solid var(--sb-border-light);
-// // //   border-radius: 14px;
-
-// // //   outline: none;
-
-// // //   font-size: 14px;
-// // //   font-weight: 700;
-
-// // //   cursor: pointer;
-
-// // //   transition:
-// // //     border-color 0.2s ease,
-// // //     box-shadow 0.2s ease,
-// // //     background 0.2s ease;
-// // // }
-
-// // // .match-select-wrapper select:hover {
-// // //   background: rgba(255, 255, 255, 0.07);
-// // // }
-
-// // // .match-select-wrapper select:focus {
-// // //   border-color: rgba(34, 197, 94, 0.55);
-
-// // //   box-shadow:
-// // //     0 0 0 4px rgba(34, 197, 94, 0.08);
-// // // }
-
-// // // .match-select-wrapper select option {
-// // //   color: #111827;
-// // //   background: #fff;
-// // // }
-
-// // // .match-select-wrapper > svg {
-// // //   position: absolute;
-
-// // //   right: 17px;
-// // //   top: 50%;
-
-// // //   transform: translateY(-50%);
-
-// // //   color: #9ca3af;
-
-// // //   pointer-events: none;
-// // // }
-
-// // // /* =========================================================
-// // //    EMPTY STATE
-// // // ========================================================= */
-
-// // // .empty-scoreboard-card {
-// // //   margin-top: 22px;
-// // //   padding: 70px 30px;
-
-// // //   text-align: center;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(17, 24, 36, 0.94),
-// // //       rgba(9, 13, 21, 0.94)
-// // //     );
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: var(--sb-radius);
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .empty-icon {
-// // //   width: 78px;
-// // //   height: 78px;
-
-// // //   margin: 0 auto 20px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #67e8f9;
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle,
-// // //       rgba(34, 211, 238, 0.12),
-// // //       rgba(34, 211, 238, 0.025)
-// // //     );
-
-// // //   border: 1px solid rgba(34, 211, 238, 0.14);
-// // //   border-radius: 24px;
-// // // }
-
-// // // .empty-scoreboard-card h2 {
-// // //   margin: 0 0 8px;
-
-// // //   font-size: 21px;
-// // //   letter-spacing: -0.025em;
-// // // }
-
-// // // .empty-scoreboard-card p {
-// // //   margin: 0;
-
-// // //   color: var(--sb-muted);
-// // //   font-size: 13px;
-// // // }
-
-// // // /* =========================================================
-// // //    START MATCH
-// // // ========================================================= */
-
-// // // .start-match-card {
-// // //   position: relative;
-
-// // //   margin-top: 22px;
-// // //   padding: 25px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 20px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(15, 30, 23, 0.96),
-// // //       rgba(10, 18, 20, 0.96)
-// // //     );
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.16);
-// // //   border-radius: var(--sb-radius);
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .start-match-icon {
-// // //   width: 62px;
-// // //   height: 62px;
-
-// // //   flex: 0 0 62px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #86efac;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(34, 197, 94, 0.2),
-// // //       rgba(22, 163, 74, 0.07)
-// // //     );
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.18);
-// // //   border-radius: 18px;
-// // // }
-
-// // // .start-match-content {
-// // //   flex: 1;
-// // // }
-
-// // // .start-match-content h2 {
-// // //   margin: 6px 0 5px;
-
-// // //   font-size: 21px;
-// // //   letter-spacing: -0.03em;
-// // // }
-
-// // // .start-match-content h2 span {
-// // //   color: var(--sb-muted);
-// // //   font-weight: 500;
-// // // }
-
-// // // .start-match-content p {
-// // //   margin: 0;
-
-// // //   color: var(--sb-muted);
-// // //   font-size: 13px;
-// // // }
-
-// // // /* =========================================================
-// // //    BUTTONS
-// // // ========================================================= */
-
-// // // .primary-action-button,
-// // // .secondary-action-button,
-// // // .complete-button,
-// // // .undo-button,
-// // // .record-exception-button,
-// // // .new-bowler-form button {
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   justify-content: center;
-// // //   gap: 8px;
-
-// // //   border: 0;
-
-// // //   font-family: inherit;
-// // //   font-size: 12px;
-// // //   font-weight: 800;
-
-// // //   cursor: pointer;
-
-// // //   transition:
-// // //     transform 0.2s ease,
-// // //     box-shadow 0.2s ease,
-// // //     background 0.2s ease,
-// // //     border-color 0.2s ease;
-// // // }
-
-// // // .primary-action-button {
-// // //   min-height: 46px;
-// // //   padding: 0 18px;
-
-// // //   color: #04110a;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       #4ade80,
-// // //       #16a34a
-// // //     );
-
-// // //   border-radius: 12px;
-
-// // //   box-shadow:
-// // //     0 10px 30px rgba(34, 197, 94, 0.18);
-// // // }
-
-// // // .primary-action-button:hover {
-// // //   transform: translateY(-2px);
-
-// // //   box-shadow:
-// // //     0 15px 35px rgba(34, 197, 94, 0.28);
-// // // }
-
-// // // .secondary-action-button {
-// // //   min-height: 43px;
-// // //   padding: 0 15px;
-
-// // //   color: #dbeafe;
-
-// // //   background: rgba(255, 255, 255, 0.055);
-
-// // //   border: 1px solid var(--sb-border-light);
-// // //   border-radius: 11px;
-// // // }
-
-// // // .secondary-action-button:hover {
-// // //   transform: translateY(-1px);
-// // //   background: rgba(255, 255, 255, 0.09);
-// // // }
-
-// // // .complete-button {
-// // //   min-height: 43px;
-// // //   padding: 0 17px;
-
-// // //   color: #fff;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       #ef4444,
-// // //       #b91c1c
-// // //     );
-
-// // //   border-radius: 11px;
-
-// // //   box-shadow:
-// // //     0 10px 25px rgba(239, 68, 68, 0.14);
-// // // }
-
-// // // .complete-button:hover {
-// // //   transform: translateY(-1px);
-
-// // //   box-shadow:
-// // //     0 15px 30px rgba(239, 68, 68, 0.22);
-// // // }
-
-// // // button:disabled {
-// // //   cursor: not-allowed;
-// // //   opacity: 0.5;
-// // //   transform: none !important;
-// // // }
-
-// // // /* =========================================================
-// // //    COMPLETED RESULT BANNER
-// // // ========================================================= */
-
-// // // .completed-result-banner {
-// // //   margin-top: 22px;
-// // //   padding: 20px 22px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 16px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(34, 197, 94, 0.13),
-// // //       rgba(15, 21, 31, 0.96)
-// // //     );
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.24);
-// // //   border-radius: var(--sb-radius);
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .completed-result-icon {
-// // //   width: 54px;
-// // //   height: 54px;
-// // //   flex-shrink: 0;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #4ade80;
-
-// // //   background: rgba(34, 197, 94, 0.13);
-// // //   border: 1px solid rgba(34, 197, 94, 0.22);
-// // //   border-radius: 16px;
-// // // }
-
-// // // .completed-result-content {
-// // //   flex: 1;
-// // //   min-width: 0;
-// // // }
-
-// // // .completed-result-label {
-// // //   display: block;
-// // //   margin-bottom: 5px;
-
-// // //   color: #4ade80;
-// // //   font-size: 10px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.16em;
-// // // }
-
-// // // .completed-result-content h2 {
-// // //   margin: 0;
-// // //   color: #f8fafc;
-// // //   font-size: 23px;
-// // //   font-weight: 900;
-// // //   letter-spacing: -0.03em;
-// // // }
-
-// // // .completed-result-content p {
-// // //   margin: 5px 0 0;
-// // //   color: var(--sb-muted);
-// // //   font-size: 14px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .final-score-card {
-// // //   margin-top: 16px;
-// // //   padding: 24px;
-
-// // //   display: grid;
-// // //   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-// // //   align-items: center;
-// // //   gap: 24px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(20, 27, 39, 0.96),
-// // //       rgba(10, 15, 23, 0.96)
-// // //     );
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.08);
-// // //   border-radius: var(--sb-radius);
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .final-score-team {
-// // //   display: flex;
-// // //   flex-direction: column;
-// // //   gap: 6px;
-// // // }
-
-// // // .final-score-team:first-child {
-// // //   text-align: left;
-// // // }
-
-// // // .final-score-team:last-child {
-// // //   text-align: right;
-// // // }
-
-// // // .final-score-team span {
-// // //   color: var(--sb-muted);
-// // //   font-size: 11px;
-// // //   font-weight: 800;
-// // //   letter-spacing: 0.08em;
-// // //   text-transform: uppercase;
-// // // }
-
-// // // .final-score-team strong {
-// // //   color: #f8fafc;
-// // //   font-size: 38px;
-// // //   font-weight: 900;
-// // //   line-height: 1;
-// // //   font-variant-numeric: tabular-nums;
-// // // }
-
-// // // .final-score-vs {
-// // //   color: #657184;
-// // //   font-size: 11px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.12em;
-// // // }
-
-// // // .bowler-final-overs {
-// // //   margin-top: 10px;
-// // //   display: inline-flex;
-// // //   align-items: baseline;
-// // //   gap: 6px;
-// // // }
-
-// // // .bowler-final-overs strong {
-// // //   color: #f8fafc;
-// // //   font-size: 18px;
-// // //   font-weight: 900;
-// // //   font-variant-numeric: tabular-nums;
-// // // }
-
-// // // .bowler-final-overs span {
-// // //   color: #7e8999;
-// // //   font-size: 10px;
-// // //   font-weight: 800;
-// // //   text-transform: uppercase;
-// // // }
-
-// // // .selection-required-message {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 12px;
-// // //   margin-top: 14px;
-// // //   padding: 14px 16px;
-// // //   border-radius: 14px;
-// // //   color: #cbd5e1;
-// // //   background: rgba(56, 189, 248, 0.07);
-// // //   border: 1px solid rgba(56, 189, 248, 0.15);
-// // // }
-
-// // // .selection-required-message svg {
-// // //   flex-shrink: 0;
-// // //   color: #38bdf8;
-// // // }
-
-// // // .selection-required-message div {
-// // //   display: flex;
-// // //   flex-direction: column;
-// // //   gap: 3px;
-// // // }
-
-// // // .selection-required-message strong {
-// // //   color: #f8fafc;
-// // //   font-size: 13px;
-// // // }
-
-// // // .selection-required-message span {
-// // //   color: #8290a2;
-// // //   font-size: 12px;
-// // // }
-
-// // // /* =========================================================
-// // //    COMPLETED MATCH
-// // // ========================================================= */
-
-// // // .completed-match-card {
-// // //   margin-top: 22px;
-// // //   padding: 27px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 20px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(35, 29, 10, 0.94),
-// // //       rgba(20, 17, 10, 0.96)
-// // //     );
-
-// // //   border: 1px solid rgba(250, 204, 21, 0.17);
-// // //   border-radius: var(--sb-radius);
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .completed-icon {
-// // //   width: 62px;
-// // //   height: 62px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #fde68a;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(250, 204, 21, 0.16),
-// // //       rgba(180, 83, 9, 0.08)
-// // //     );
-
-// // //   border: 1px solid rgba(250, 204, 21, 0.17);
-// // //   border-radius: 18px;
-// // // }
-
-// // // .completed-match-card > div:nth-child(2) {
-// // //   flex: 1;
-// // // }
-
-// // // .completed-match-card h2 {
-// // //   margin: 5px 0;
-
-// // //   font-size: 21px;
-// // //   letter-spacing: -0.03em;
-// // // }
-
-// // // .completed-match-card h2 span {
-// // //   color: var(--sb-muted);
-// // //   font-weight: 500;
-// // // }
-
-// // // .completed-match-card p {
-// // //   margin: 0;
-
-// // //   color: var(--sb-muted);
-// // //   font-size: 13px;
-// // // }
-
-// // // /* =========================================================
-// // //    SCORE HERO
-// // // ========================================================= */
-
-// // // .score-hero {
-// // //   position: relative;
-// // //   overflow: hidden;
-
-// // //   margin-top: 22px;
-// // //   padding: 30px;
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle at 80% 15%,
-// // //       rgba(34, 197, 94, 0.12),
-// // //       transparent 32%
-// // //     ),
-// // //     linear-gradient(
-// // //       145deg,
-// // //       #111b19,
-// // //       #0a1215 60%,
-// // //       #081014
-// // //     );
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.17);
-// // //   border-radius: 26px;
-
-// // //   box-shadow:
-// // //     0 30px 80px rgba(0, 0, 0, 0.38),
-// // //     inset 0 1px 0 rgba(255, 255, 255, 0.035);
-// // // }
-
-// // // .score-hero::after {
-// // //   content: "";
-
-// // //   position: absolute;
-// // //   width: 320px;
-// // //   height: 320px;
-
-// // //   right: -150px;
-// // //   bottom: -190px;
-
-// // //   border-radius: 50%;
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.1);
-
-// // //   box-shadow:
-// // //     0 0 0 30px rgba(34, 197, 94, 0.018),
-// // //     0 0 0 60px rgba(34, 197, 94, 0.012);
-
-// // //   pointer-events: none;
-// // // }
-
-// // // .score-hero-top {
-// // //   position: relative;
-// // //   z-index: 1;
-
-// // //   display: flex;
-// // //   justify-content: space-between;
-// // //   align-items: flex-start;
-// // //   gap: 25px;
-// // // }
-
-// // // .score-hero-top .eyebrow {
-// // //   color: #86efac;
-// // // }
-
-// // // .score-hero h2 {
-// // //   margin: 8px 0 0;
-
-// // //   font-size: clamp(58px, 8vw, 92px);
-
-// // //   line-height: 0.92;
-
-// // //   letter-spacing: -0.075em;
-// // //   font-weight: 900;
-
-// // //   font-variant-numeric: tabular-nums;
-
-// // //   text-shadow:
-// // //     0 8px 30px rgba(0, 0, 0, 0.25);
-// // // }
-
-// // // .score-hero h2 span {
-// // //   margin: 0 6px;
-
-// // //   color: rgba(255, 255, 255, 0.25);
-// // //   font-weight: 500;
-// // // }
-
-// // // .score-hero-top p {
-// // //   margin: 13px 0 0;
-
-// // //   color: #9ca3af;
-
-// // //   font-size: 13px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .target-box {
-// // //   min-width: 135px;
-
-// // //   padding: 16px 18px;
-
-// // //   text-align: right;
-
-// // //   background: rgba(255, 255, 255, 0.045);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.09);
-// // //   border-radius: 16px;
-// // // }
-
-// // // .target-box span {
-// // //   display: block;
-
-// // //   color: #7c8797;
-
-// // //   font-size: 9px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.17em;
-// // // }
-
-// // // .target-box strong {
-// // //   display: block;
-
-// // //   margin-top: 5px;
-
-// // //   color: #f8fafc;
-
-// // //   font-size: 27px;
-// // //   line-height: 1;
-
-// // //   font-variant-numeric: tabular-nums;
-// // // }
-
-// // // .score-meta {
-// // //   position: relative;
-// // //   z-index: 2;
-
-// // //   display: flex;
-// // //   flex-wrap: wrap;
-// // //   gap: 10px;
-
-// // //   margin-top: 30px;
-// // // }
-
-// // // .score-meta div {
-// // //   min-height: 36px;
-
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 8px;
-
-// // //   padding: 0 12px;
-
-// // //   color: #aeb9c7;
-
-// // //   background: rgba(255, 255, 255, 0.04);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.07);
-// // //   border-radius: 10px;
-
-// // //   font-size: 11px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .score-meta svg {
-// // //   color: #67e8f9;
-// // // }
-
-// // // /* =========================================================
-// // //    LAST ACTION
-// // // ========================================================= */
-
-// // // .last-action {
-// // //   margin-top: 15px;
-// // //   padding: 13px 16px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 10px;
-
-// // //   color: #bbf7d0;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       90deg,
-// // //       rgba(34, 197, 94, 0.11),
-// // //       rgba(34, 197, 94, 0.025)
-// // //     );
-
-// // //   border: 1px solid rgba(34, 197, 94, 0.12);
-// // //   border-radius: 13px;
-
-// // //   font-size: 12px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .last-action svg {
-// // //   color: #4ade80;
-// // // }
-
-// // // /* =========================================================
-// // //    NEW BOWLER
-// // // ========================================================= */
-
-// // // .new-bowler-card {
-// // //   margin-top: 18px;
-// // //   padding: 20px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 17px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(56, 189, 248, 0.075),
-// // //       rgba(14, 23, 38, 0.92)
-// // //     );
-
-// // //   border: 1px solid rgba(56, 189, 248, 0.13);
-// // //   border-radius: 18px;
-
-// // //   box-shadow: 0 18px 45px rgba(0, 0, 0, 0.2);
-// // // }
-
-// // // .new-bowler-icon {
-// // //   width: 50px;
-// // //   height: 50px;
-
-// // //   flex: 0 0 50px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #7dd3fc;
-
-// // //   background: rgba(56, 189, 248, 0.09);
-
-// // //   border: 1px solid rgba(56, 189, 248, 0.14);
-// // //   border-radius: 14px;
-// // // }
-
-// // // .new-bowler-text {
-// // //   flex: 1;
-// // // }
-
-// // // .new-bowler-text h3 {
-// // //   margin: 4px 0;
-
-// // //   font-size: 17px;
-// // // }
-
-// // // .new-bowler-text p {
-// // //   margin: 0;
-
-// // //   color: var(--sb-muted);
-// // //   font-size: 12px;
-// // // }
-
-// // // .new-bowler-form {
-// // //   display: flex;
-// // //   gap: 9px;
-// // // }
-
-// // // .new-bowler-form input,
-// // // .new-bowler-form select {
-// // //   width: 220px;
-// // // }
-
-// // // /* =========================================================
-// // //    INPUTS
-// // // ========================================================= */
-
-// // // .scoreboard-page input,
-// // // .scoreboard-page select {
-// // //   box-sizing: border-box;
-
-// // //   color: #f8fafc;
-
-// // //   background:
-// // //     rgba(255, 255, 255, 0.045);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.1);
-
-// // //   outline: none;
-
-// // //   font-family: inherit;
-
-// // //   transition:
-// // //     border-color 0.2s ease,
-// // //     box-shadow 0.2s ease,
-// // //     background 0.2s ease;
-// // // }
-
-// // // .scoreboard-page input:focus,
-// // // .scoreboard-page select:focus {
-// // //   border-color: rgba(56, 189, 248, 0.45);
-
-// // //   background: rgba(255, 255, 255, 0.065);
-
-// // //   box-shadow:
-// // //     0 0 0 4px rgba(56, 189, 248, 0.07);
-// // // }
-
-// // // .scoreboard-page input::placeholder {
-// // //   color: #667386;
-// // // }
-
-// // // /* =========================================================
-// // //    PLAYERS
-// // // ========================================================= */
-
-// // // .players-grid {
-// // //   margin-top: 18px;
-
-// // //   display: grid;
-// // //   grid-template-columns:
-// // //     minmax(0, 1fr)
-// // //     minmax(0, 1fr)
-// // //     minmax(0, 1fr);
-
-// // //   gap: 15px;
-// // // }
-
-// // // .player-card {
-// // //   position: relative;
-// // //   overflow: hidden;
-
-// // //   min-height: 205px;
-
-// // //   padding: 20px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(17, 24, 36, 0.94),
-// // //       rgba(9, 14, 22, 0.94)
-// // //     );
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: 19px;
-
-// // //   box-shadow:
-// // //     0 18px 45px rgba(0, 0, 0, 0.22);
-
-// // //   transition:
-// // //     transform 0.2s ease,
-// // //     border-color 0.2s ease;
-// // // }
-
-// // // .player-card:hover {
-// // //   transform: translateY(-2px);
-// // //   border-color: rgba(255, 255, 255, 0.13);
-// // // }
-
-// // // .striker-card {
-// // //   border-color: rgba(34, 197, 94, 0.18);
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle at 100% 0%,
-// // //       rgba(34, 197, 94, 0.1),
-// // //       transparent 38%
-// // //     ),
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(17, 28, 23, 0.95),
-// // //       rgba(9, 15, 19, 0.95)
-// // //     );
-// // // }
-
-// // // .bowler-card {
-// // //   background:
-// // //     radial-gradient(
-// // //       circle at 100% 0%,
-// // //       rgba(56, 189, 248, 0.07),
-// // //       transparent 40%
-// // //     ),
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(17, 24, 36, 0.94),
-// // //       rgba(9, 14, 22, 0.94)
-// // //     );
-// // // }
-
-// // // .player-card-header {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   justify-content: space-between;
-// // // }
-
-// // // .player-role {
-// // //   color: #718096;
-
-// // //   font-size: 9px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.17em;
-// // // }
-
-// // // .batting-dot {
-// // //   width: 8px;
-// // //   height: 8px;
-
-// // //   border-radius: 50%;
-
-// // //   background: var(--sb-green);
-
-// // //   box-shadow:
-// // //     0 0 0 5px rgba(34, 197, 94, 0.07),
-// // //     0 0 14px rgba(34, 197, 94, 0.6);
-// // // }
-
-// // // .player-name {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 9px;
-
-// // //   margin-top: 20px;
-// // // }
-
-// // // .player-name svg {
-// // //   flex: 0 0 auto;
-// // //   color: #7dd3fc;
-// // // }
-
-// // // .player-name input,
-// // // .player-name select {
-// // //   min-width: 0;
-// // //   width: 100%;
-
-// // //   height: 39px;
-
-// // //   padding: 0 11px;
-
-// // //   border-radius: 10px;
-
-// // //   font-size: 13px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .player-stat {
-// // //   display: flex;
-// // //   align-items: baseline;
-// // //   gap: 7px;
-
-// // //   margin-top: 19px;
-// // // }
-
-// // // .player-stat strong {
-// // //   font-size: 35px;
-// // //   line-height: 1;
-
-// // //   letter-spacing: -0.05em;
-// // //   font-variant-numeric: tabular-nums;
-// // // }
-
-// // // .player-stat span {
-// // //   color: #7f8a9a;
-
-// // //   font-size: 12px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .player-mini-stats {
-// // //   display: flex;
-// // //   gap: 8px;
-
-// // //   margin-top: 17px;
-// // // }
-
-// // // .player-mini-stats span {
-// // //   padding: 7px 10px;
-
-// // //   color: #8f9aaa;
-
-// // //   background: rgba(255, 255, 255, 0.035);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.06);
-// // //   border-radius: 8px;
-
-// // //   font-size: 10px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .player-mini-stats strong {
-// // //   margin-left: 4px;
-// // //   color: #f8fafc;
-// // // }
-
-// // // .bowler-stat-line {
-// // //   margin-top: 25px;
-
-// // //   display: flex;
-// // //   align-items: baseline;
-// // //   gap: 7px;
-
-// // //   flex-wrap: wrap;
-// // // }
-
-// // // .bowler-stat-line strong {
-// // //   color: #f8fafc;
-
-// // //   font-size: 32px;
-// // //   line-height: 1;
-
-// // //   font-variant-numeric: tabular-nums;
-// // // }
-
-// // // .bowler-stat-line span {
-// // //   color: #7e8999;
-
-// // //   margin-right: 10px;
-
-// // //   font-size: 11px;
-// // //   font-weight: 700;
-// // // }
-
-// // // /* =========================================================
-// // //    CURRENT OVER
-// // // ========================================================= */
-
-// // // .current-over-card {
-// // //   margin-top: 18px;
-// // //   padding: 22px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(17, 24, 36, 0.96),
-// // //       rgba(9, 14, 22, 0.96)
-// // //     );
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: 20px;
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .current-over-header {
-// // //   display: flex;
-// // //   justify-content: space-between;
-// // //   align-items: center;
-// // // }
-
-// // // .current-over-header h3 {
-// // //   margin: 5px 0 0;
-
-// // //   font-size: 18px;
-// // //   letter-spacing: -0.025em;
-// // // }
-
-// // // .over-number {
-// // //   padding: 8px 11px;
-
-// // //   color: #c4b5fd;
-
-// // //   background: var(--sb-purple-soft);
-
-// // //   border: 1px solid rgba(167, 139, 250, 0.15);
-// // //   border-radius: 9px;
-
-// // //   font-size: 10px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.06em;
-// // // }
-
-// // // .current-over-balls {
-// // //   min-height: 72px;
-
-// // //   margin-top: 20px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 10px;
-
-// // //   overflow-x: auto;
-// // //   padding-bottom: 4px;
-// // // }
-
-// // // .current-over-balls::-webkit-scrollbar {
-// // //   height: 4px;
-// // // }
-
-// // // .current-over-balls::-webkit-scrollbar-thumb {
-// // //   background: rgba(255, 255, 255, 0.12);
-// // //   border-radius: 99px;
-// // // }
-
-// // // .empty-over {
-// // //   width: 100%;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   min-height: 62px;
-
-// // //   color: #677386;
-
-// // //   background: rgba(255, 255, 255, 0.025);
-
-// // //   border: 1px dashed rgba(255, 255, 255, 0.09);
-// // //   border-radius: 13px;
-
-// // //   font-size: 11px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .ball-result {
-// // //   position: relative;
-
-// // //   width: 54px;
-// // //   height: 54px;
-
-// // //   flex: 0 0 54px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #d9e2ed;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(255, 255, 255, 0.07),
-// // //       rgba(255, 255, 255, 0.025)
-// // //     );
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.1);
-// // //   border-radius: 50%;
-
-// // //   font-size: 12px;
-
-// // //   box-shadow:
-// // //     0 7px 18px rgba(0, 0, 0, 0.2);
-// // // }
-
-// // // .ball-result strong {
-// // //   font-weight: 900;
-// // //   white-space: nowrap;
-// // // }
-
-// // // .ball-extra {
-// // //   color: #fde68a;
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle,
-// // //       rgba(250, 204, 21, 0.13),
-// // //       rgba(250, 204, 21, 0.025)
-// // //     );
-
-// // //   border-color: rgba(250, 204, 21, 0.23);
-// // // }
-
-// // // .ball-wicket {
-// // //   color: #fecaca;
-
-// // //   background:
-// // //     radial-gradient(
-// // //       circle,
-// // //       rgba(239, 68, 68, 0.17),
-// // //       rgba(127, 29, 29, 0.035)
-// // //     );
-
-// // //   border-color: rgba(239, 68, 68, 0.3);
-
-// // //   box-shadow:
-// // //     0 8px 24px rgba(239, 68, 68, 0.12);
-// // // }
-
-// // // .ball-wicket-mark {
-// // //   position: absolute;
-
-// // //   right: -2px;
-// // //   top: -3px;
-
-// // //   width: 17px;
-// // //   height: 17px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: white;
-
-// // //   background: #dc2626;
-
-// // //   border: 2px solid #0d131c;
-// // //   border-radius: 50%;
-
-// // //   font-size: 7px;
-// // //   font-weight: 900;
-// // // }
-
-// // // .over-legend {
-// // //   display: flex;
-// // //   flex-wrap: wrap;
-// // //   gap: 17px;
-
-// // //   margin-top: 16px;
-// // // }
-
-// // // .over-legend span {
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   gap: 6px;
-
-// // //   color: #768294;
-
-// // //   font-size: 9px;
-// // //   font-weight: 800;
-// // //   text-transform: uppercase;
-// // //   letter-spacing: 0.08em;
-// // // }
-
-// // // .legend-dot {
-// // //   width: 6px;
-// // //   height: 6px;
-
-// // //   display: inline-block;
-
-// // //   border-radius: 50%;
-// // // }
-
-// // // .legend-dot.legal {
-// // //   background: #64748b;
-// // // }
-
-// // // .legend-dot.extra {
-// // //   background: #facc15;
-// // // }
-
-// // // .legend-dot.wicket {
-// // //   background: #ef4444;
-// // // }
-
-// // // /* =========================================================
-// // //    SCORING CARD
-// // // ========================================================= */
-
-// // // .scoring-card {
-// // //   margin-top: 18px;
-// // //   padding: 25px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(18, 26, 38, 0.97),
-// // //       rgba(9, 14, 22, 0.97)
-// // //     );
-
-// // //   border: 1px solid rgba(56, 189, 248, 0.1);
-// // //   border-radius: 22px;
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .scoring-header {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   justify-content: space-between;
-// // //   gap: 15px;
-// // // }
-
-// // // .scoring-header h3 {
-// // //   margin: 5px 0 0;
-
-// // //   font-size: 19px;
-// // //   letter-spacing: -0.025em;
-// // // }
-
-// // // .selected-run {
-// // //   padding: 8px 12px;
-
-// // //   color: #94a3b8;
-
-// // //   background: rgba(255, 255, 255, 0.045);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.08);
-// // //   border-radius: 10px;
-
-// // //   font-size: 10px;
-// // //   font-weight: 800;
-// // // }
-
-// // // .selected-run strong {
-// // //   margin-left: 5px;
-
-// // //   color: #f8fafc;
-
-// // //   font-size: 15px;
-// // // }
-
-// // // /* =========================================================
-// // //    RUN BUTTONS
-// // // ========================================================= */
-
-// // // .run-buttons {
-// // //   display: grid;
-
-// // //   grid-template-columns:
-// // //     repeat(6, minmax(0, 1fr));
-
-// // //   gap: 10px;
-
-// // //   margin-top: 23px;
-// // // }
-
-// // // .run-button {
-// // //   height: 64px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #f8fafc;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(255, 255, 255, 0.075),
-// // //       rgba(255, 255, 255, 0.025)
-// // //     );
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.1);
-// // //   border-radius: 14px;
-
-// // //   font-family: inherit;
-
-// // //   font-size: 20px;
-// // //   font-weight: 900;
-
-// // //   cursor: pointer;
-
-// // //   box-shadow:
-// // //     0 8px 20px rgba(0, 0, 0, 0.17);
-
-// // //   transition:
-// // //     transform 0.16s ease,
-// // //     background 0.16s ease,
-// // //     border-color 0.16s ease,
-// // //     box-shadow 0.16s ease;
-// // // }
-
-// // // .run-button:hover {
-// // //   transform: translateY(-3px);
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(255, 255, 255, 0.12),
-// // //       rgba(255, 255, 255, 0.045)
-// // //     );
-
-// // //   border-color: rgba(255, 255, 255, 0.17);
-
-// // //   box-shadow:
-// // //     0 13px 28px rgba(0, 0, 0, 0.25);
-// // // }
-
-// // // .run-button:active {
-// // //   transform: translateY(1px) scale(0.98);
-// // // }
-
-// // // .run-button.dot {
-// // //   color: #94a3b8;
-// // // }
-
-// // // .run-button.four {
-// // //   color: #67e8f9;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(34, 211, 238, 0.11),
-// // //       rgba(34, 211, 238, 0.025)
-// // //     );
-
-// // //   border-color: rgba(34, 211, 238, 0.18);
-// // // }
-
-// // // .run-button.six {
-// // //   color: #c4b5fd;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(167, 139, 250, 0.13),
-// // //       rgba(167, 139, 250, 0.025)
-// // //     );
-
-// // //   border-color: rgba(167, 139, 250, 0.2);
-// // // }
-
-// // // /* =========================================================
-// // //    SPECIAL BUTTONS
-// // // ========================================================= */
-
-// // // .special-buttons {
-// // //   display: grid;
-
-// // //   grid-template-columns:
-// // //     repeat(3, minmax(0, 1fr));
-
-// // //   gap: 10px;
-
-// // //   margin-top: 12px;
-// // // }
-
-// // // .special-button {
-// // //   min-height: 53px;
-
-// // //   display: inline-flex;
-// // //   align-items: center;
-// // //   justify-content: center;
-
-// // //   border-radius: 13px;
-
-// // //   font-family: inherit;
-
-// // //   font-size: 11px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.08em;
-
-// // //   cursor: pointer;
-
-// // //   transition:
-// // //     transform 0.18s ease,
-// // //     box-shadow 0.18s ease;
-// // // }
-
-// // // .special-button:hover {
-// // //   transform: translateY(-2px);
-// // // }
-
-// // // .special-button.wide {
-// // //   color: #fde68a;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(250, 204, 21, 0.13),
-// // //       rgba(250, 204, 21, 0.035)
-// // //     );
-
-// // //   border: 1px solid rgba(250, 204, 21, 0.18);
-// // // }
-
-// // // .special-button.no-ball {
-// // //   color: #93c5fd;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(59, 130, 246, 0.13),
-// // //       rgba(59, 130, 246, 0.035)
-// // //     );
-
-// // //   border: 1px solid rgba(59, 130, 246, 0.18);
-// // // }
-
-// // // .special-button.wicket {
-// // //   color: #fecaca;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       rgba(239, 68, 68, 0.16),
-// // //       rgba(127, 29, 29, 0.05)
-// // //     );
-
-// // //   border: 1px solid rgba(239, 68, 68, 0.2);
-
-// // //   box-shadow:
-// // //     0 8px 24px rgba(239, 68, 68, 0.08);
-// // // }
-
-// // // /* =========================================================
-// // //    MANUAL EXCEPTION
-// // // ========================================================= */
-
-// // // .manual-exception-wrapper {
-// // //   margin-top: 20px;
-
-// // //   border: 1px solid rgba(167, 139, 250, 0.12);
-// // //   border-radius: 16px;
-
-// // //   background:
-// // //     rgba(167, 139, 250, 0.025);
-
-// // //   overflow: hidden;
-// // // }
-
-// // // .manual-exception-toggle {
-// // //   width: 100%;
-// // //   min-height: 55px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 10px;
-
-// // //   padding: 0 16px;
-
-// // //   color: #c4b5fd;
-
-// // //   background: transparent;
-
-// // //   border: 0;
-
-// // //   font-family: inherit;
-
-// // //   font-size: 12px;
-// // //   font-weight: 800;
-
-// // //   text-align: left;
-
-// // //   cursor: pointer;
-// // // }
-
-// // // .manual-exception-toggle svg:first-child {
-// // //   color: #a78bfa;
-// // // }
-
-// // // .manual-exception-toggle svg:last-child {
-// // //   margin-left: auto;
-
-// // //   transition: transform 0.25s ease;
-// // // }
-
-// // // .manual-exception-toggle .rotate {
-// // //   transform: rotate(180deg);
-// // // }
-
-// // // .manual-exception-toggle:hover {
-// // //   background: rgba(167, 139, 250, 0.045);
-// // // }
-
-// // // .manual-exception-panel {
-// // //   padding: 22px;
-
-// // //   border-top: 1px solid rgba(167, 139, 250, 0.1);
-
-// // //   background:
-// // //     linear-gradient(
-// // //       180deg,
-// // //       rgba(15, 19, 29, 0.9),
-// // //       rgba(10, 14, 21, 0.96)
-// // //     );
-// // // }
-
-// // // .exception-header h4 {
-// // //   margin: 6px 0 5px;
-
-// // //   font-size: 18px;
-// // //   letter-spacing: -0.025em;
-// // // }
-
-// // // .exception-header p {
-// // //   margin: 0;
-
-// // //   color: var(--sb-muted);
-
-// // //   font-size: 12px;
-// // // }
-
-// // // .exception-section {
-// // //   margin-top: 22px;
-// // // }
-
-// // // .exception-section > label {
-// // //   display: block;
-
-// // //   margin-bottom: 10px;
-
-// // //   color: #738093;
-
-// // //   font-size: 9px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.15em;
-// // // }
-
-// // // .exception-quick-grid {
-// // //   display: grid;
-
-// // //   grid-template-columns:
-// // //     repeat(5, minmax(0, 1fr));
-
-// // //   gap: 9px;
-// // // }
-
-// // // .quick-exception {
-// // //   min-height: 46px;
-
-// // //   color: #d8e1ed;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(255, 255, 255, 0.06),
-// // //       rgba(255, 255, 255, 0.025)
-// // //     );
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.09);
-// // //   border-radius: 11px;
-
-// // //   font-family: inherit;
-
-// // //   font-size: 11px;
-// // //   font-weight: 900;
-
-// // //   cursor: pointer;
-
-// // //   transition:
-// // //     transform 0.16s ease,
-// // //     border-color 0.16s ease,
-// // //     background 0.16s ease;
-// // // }
-
-// // // .quick-exception:hover {
-// // //   transform: translateY(-2px);
-
-// // //   background: rgba(255, 255, 255, 0.08);
-// // //   border-color: rgba(255, 255, 255, 0.15);
-// // // }
-
-// // // .quick-exception.danger {
-// // //   color: #fecaca;
-
-// // //   background:
-// // //     rgba(239, 68, 68, 0.075);
-
-// // //   border-color:
-// // //     rgba(239, 68, 68, 0.16);
-// // // }
-
-// // // .quick-exception.runout {
-// // //   color: #fde68a;
-
-// // //   background:
-// // //     rgba(250, 204, 21, 0.055);
-
-// // //   border-color:
-// // //     rgba(250, 204, 21, 0.13);
-// // // }
-
-// // // /* =========================================================
-// // //    EXCEPTION FORM
-// // // ========================================================= */
-
-// // // .exception-input-grid {
-// // //   display: grid;
-
-// // //   grid-template-columns:
-// // //     1fr 1fr;
-
-// // //   gap: 12px;
-// // // }
-
-// // // .exception-field {
-// // //   display: flex;
-// // //   flex-direction: column;
-// // //   gap: 7px;
-
-// // //   margin-top: 13px;
-// // // }
-
-// // // .exception-input-grid .exception-field {
-// // //   margin-top: 0;
-// // // }
-
-// // // .exception-field > span {
-// // //   color: #8792a3;
-
-// // //   font-size: 10px;
-// // //   font-weight: 800;
-// // // }
-
-// // // .exception-field input,
-// // // .exception-field select {
-// // //   width: 100%;
-// // //   min-height: 44px;
-
-// // //   padding: 0 12px;
-
-// // //   border-radius: 10px;
-
-// // //   font-size: 12px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .exception-field select {
-// // //   appearance: auto;
-// // // }
-
-// // // .exception-checkbox {
-// // //   margin-top: 15px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 9px;
-
-// // //   color: #aeb8c6;
-
-// // //   font-size: 11px;
-// // //   font-weight: 700;
-
-// // //   cursor: pointer;
-// // // }
-
-// // // .exception-checkbox input {
-// // //   width: 16px;
-// // //   height: 16px;
-
-// // //   accent-color: #22c55e;
-
-// // //   cursor: pointer;
-// // // }
-
-// // // .wicket-type-field {
-// // //   max-width: 50%;
-// // // }
-
-// // // .exception-preview {
-// // //   margin-top: 20px;
-// // //   padding: 15px;
-
-// // //   display: grid;
-
-// // //   grid-template-columns:
-// // //     1.4fr
-// // //     repeat(3, 1fr);
-
-// // //   gap: 8px;
-
-// // //   background:
-// // //     rgba(255, 255, 255, 0.03);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.07);
-// // //   border-radius: 13px;
-// // // }
-
-// // // .exception-preview > div {
-// // //   min-width: 0;
-
-// // //   padding: 10px;
-
-// // //   background: rgba(255, 255, 255, 0.025);
-
-// // //   border-radius: 9px;
-// // // }
-
-// // // .exception-preview span {
-// // //   display: block;
-
-// // //   color: #687487;
-
-// // //   font-size: 8px;
-// // //   font-weight: 900;
-// // //   letter-spacing: 0.1em;
-// // // }
-
-// // // .exception-preview strong {
-// // //   display: block;
-
-// // //   margin-top: 5px;
-
-// // //   color: #f8fafc;
-
-// // //   font-size: 14px;
-// // //   font-weight: 900;
-
-// // //   overflow: hidden;
-// // //   text-overflow: ellipsis;
-// // //   white-space: nowrap;
-// // // }
-
-// // // .record-exception-button {
-// // //   width: 100%;
-// // //   min-height: 48px;
-
-// // //   margin-top: 12px;
-
-// // //   color: #fff;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       135deg,
-// // //       #7c3aed,
-// // //       #5b21b6
-// // //     );
-
-// // //   border-radius: 11px;
-
-// // //   box-shadow:
-// // //     0 10px 28px rgba(124, 58, 237, 0.16);
-// // // }
-
-// // // .record-exception-button:hover {
-// // //   transform: translateY(-2px);
-
-// // //   box-shadow:
-// // //     0 15px 34px rgba(124, 58, 237, 0.24);
-// // // }
-
-// // // /* =========================================================
-// // //    HISTORY
-// // // ========================================================= */
-
-// // // .history-card {
-// // //   margin-top: 18px;
-// // //   padding: 22px;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(17, 24, 36, 0.95),
-// // //       rgba(9, 14, 22, 0.95)
-// // //     );
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: 20px;
-
-// // //   box-shadow: var(--sb-shadow);
-// // // }
-
-// // // .history-header {
-// // //   display: flex;
-// // //   align-items: center;
-// // //   justify-content: space-between;
-// // // }
-
-// // // .history-header h3 {
-// // //   margin: 5px 0 0;
-
-// // //   font-size: 18px;
-// // // }
-
-// // // .history-header > svg {
-// // //   color: #64748b;
-// // // }
-
-// // // .empty-history {
-// // //   margin-top: 18px;
-// // //   padding: 25px;
-
-// // //   text-align: center;
-
-// // //   color: #677386;
-
-// // //   background: rgba(255, 255, 255, 0.025);
-
-// // //   border: 1px dashed rgba(255, 255, 255, 0.08);
-// // //   border-radius: 12px;
-
-// // //   font-size: 11px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .history-list {
-// // //   margin-top: 17px;
-
-// // //   display: flex;
-// // //   flex-direction: column;
-
-// // //   gap: 7px;
-// // // }
-
-// // // .history-row {
-// // //   min-height: 54px;
-
-// // //   display: flex;
-// // //   align-items: center;
-// // //   gap: 13px;
-
-// // //   padding: 7px 10px;
-
-// // //   background:
-// // //     rgba(255, 255, 255, 0.028);
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.05);
-// // //   border-radius: 11px;
-// // // }
-
-// // // .history-row:hover {
-// // //   background: rgba(255, 255, 255, 0.045);
-// // // }
-
-// // // .history-ball {
-// // //   width: 39px;
-// // //   height: 39px;
-
-// // //   flex: 0 0 39px;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   color: #f8fafc;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(56, 189, 248, 0.12),
-// // //       rgba(56, 189, 248, 0.025)
-// // //     );
-
-// // //   border: 1px solid rgba(56, 189, 248, 0.12);
-// // //   border-radius: 10px;
-
-// // //   font-size: 10px;
-// // //   font-weight: 900;
-// // // }
-
-// // // .history-info {
-// // //   min-width: 0;
-
-// // //   flex: 1;
-
-// // //   display: flex;
-// // //   flex-direction: column;
-// // //   gap: 3px;
-// // // }
-
-// // // .history-info strong {
-// // //   color: #dbe4ee;
-
-// // //   font-size: 12px;
-
-// // //   overflow: hidden;
-// // //   text-overflow: ellipsis;
-// // //   white-space: nowrap;
-// // // }
-
-// // // .history-info span {
-// // //   color: #657183;
-
-// // //   font-size: 9px;
-// // //   font-weight: 700;
-// // // }
-
-// // // .history-runs {
-// // //   color: #86efac;
-
-// // //   font-size: 12px;
-// // //   font-weight: 900;
-// // // }
-
-// // // .undo-button {
-// // //   width: 100%;
-// // //   min-height: 43px;
-
-// // //   margin-top: 13px;
-
-// // //   color: #fbbf24;
-
-// // //   background:
-// // //     rgba(245, 158, 11, 0.07);
-
-// // //   border: 1px solid rgba(245, 158, 11, 0.13);
-// // //   border-radius: 10px;
-// // // }
-
-// // // .undo-button:hover {
-// // //   transform: translateY(-1px);
-
-// // //   background:
-// // //     rgba(245, 158, 11, 0.11);
-// // // }
-
-// // // /* =========================================================
-// // //    MATCH CONTROLS
-// // // ========================================================= */
-
-// // // .match-controls-card {
-// // //   margin-top: 18px;
-// // //   padding: 17px;
-
-// // //   display: flex;
-// // //   justify-content: flex-end;
-// // //   gap: 10px;
-
-// // //   background:
-// // //     rgba(11, 16, 24, 0.9);
-
-// // //   border: 1px solid var(--sb-border);
-// // //   border-radius: 18px;
-
-// // //   box-shadow:
-// // //     0 18px 45px rgba(0, 0, 0, 0.2);
-// // // }
-
-// // // /* =========================================================
-// // //    LOADING
-// // // ========================================================= */
-
-// // // .loading-overlay {
-// // //   position: fixed;
-// // //   inset: 0;
-
-// // //   z-index: 100;
-
-// // //   display: grid;
-// // //   place-items: center;
-
-// // //   padding: 20px;
-
-// // //   background:
-// // //     rgba(3, 6, 10, 0.66);
-
-// // //   backdrop-filter: blur(10px);
-// // //   -webkit-backdrop-filter: blur(10px);
-// // // }
-
-// // // .loading-card {
-// // //   min-width: 220px;
-
-// // //   padding: 25px;
-
-// // //   display: flex;
-// // //   flex-direction: column;
-// // //   align-items: center;
-
-// // //   gap: 8px;
-
-// // //   text-align: center;
-
-// // //   background:
-// // //     linear-gradient(
-// // //       145deg,
-// // //       rgba(20, 27, 39, 0.97),
-// // //       rgba(9, 14, 22, 0.98)
-// // //     );
-
-// // //   border: 1px solid rgba(255, 255, 255, 0.1);
-// // //   border-radius: 18px;
-
-// // //   box-shadow:
-// // //     0 30px 80px rgba(0, 0, 0, 0.5);
-// // // }
-
-// // // .loading-spinner {
-// // //   width: 38px;
-// // //   height: 38px;
-
-// // //   margin-bottom: 5px;
-
-// // //   border-radius: 50%;
-
-// // //   border:
-// // //     3px solid rgba(255, 255, 255, 0.09);
-
-// // //   border-top-color: #22c55e;
-
-// // //   animation:
-// // //     spin 0.8s linear infinite;
-// // // }
-
-// // // @keyframes spin {
-// // //   to {
-// // //     transform: rotate(360deg);
-// // //   }
-// // // }
-
-// // // .loading-card strong {
-// // //   color: #f8fafc;
-
-// // //   font-size: 13px;
-// // // }
-
-// // // .loading-card span {
-// // //   color: #697587;
-
-// // //   font-size: 10px;
-// // //   font-weight: 700;
-// // // }
-
-// // // /* =========================================================
-// // //    SCROLLBAR
-// // // ========================================================= */
-
-// // // .scoreboard-page::-webkit-scrollbar {
-// // //   width: 9px;
-// // // }
-
-// // // .scoreboard-page::-webkit-scrollbar-track {
-// // //   background: #06090e;
-// // // }
-
-// // // .scoreboard-page::-webkit-scrollbar-thumb {
-// // //   background:
-// // //     linear-gradient(
-// // //       #263242,
-// // //       #151e2b
-// // //     );
-
-// // //   border-radius: 20px;
-
-// // //   border: 2px solid #06090e;
-// // // }
-
-// // // .scoreboard-page::-webkit-scrollbar-thumb:hover {
-// // //   background: #344154;
-// // // }
-
-// // // /* =========================================================
-// // //    RESPONSIVE - TABLET
-// // // ========================================================= */
-
-// // // @media (max-width: 950px) {
-// // //   .scoreboard-content {
-// // //     width: min(100% - 28px, 760px);
-// // //   }
-
-// // //   .players-grid {
-// // //     grid-template-columns:
-// // //       repeat(2, minmax(0, 1fr));
-// // //   }
-
-// // //   .bowler-card {
-// // //     grid-column: span 2;
-// // //   }
-
-// // //   .exception-quick-grid {
-// // //     grid-template-columns:
-// // //       repeat(4, minmax(0, 1fr));
-// // //   }
-
-// // //   .run-buttons {
-// // //     grid-template-columns:
-// // //       repeat(3, minmax(0, 1fr));
-// // //   }
-// // // }
-
-// // // /* =========================================================
-// // //    RESPONSIVE - MOBILE
-// // // ========================================================= */
-
-// // // @media (max-width: 700px) {
-// // //   .scoreboard-header {
-// // //     position: relative;
-
-// // //     padding: 14px 16px;
-
-// // //     align-items: flex-start;
-// // //   }
-
-// // //   .header-left {
-// // //     gap: 12px;
-// // //   }
-
-// // //   .back-button {
-// // //     width: 42px;
-// // //     padding: 0;
-
-// // //     justify-content: center;
-
-// // //     font-size: 0;
-// // //   }
-
-// // //   .back-button svg {
-// // //     margin: 0;
-// // //   }
-
-// // //   .page-brand h1 {
-// // //     font-size: 17px;
-// // //   }
-
-// // //   .page-brand p {
-// // //     font-size: 8px;
-// // //   }
-
-// // //   .brand-icon {
-// // //     width: 40px;
-// // //     height: 40px;
-// // //   }
-
-// // //   .role-badge {
-// // //     padding: 0 9px;
-
-// // //     font-size: 9px;
-// // //   }
-
-// // //   .role-badge svg {
-// // //     display: none;
-// // //   }
-
-// // //   .scoreboard-content {
-// // //     width: calc(100% - 20px);
-// // //     margin-top: 16px;
-// // //   }
-
-// // //   .match-selector-card,
-// // //   .score-hero,
-// // //   .scoring-card,
-// // //   .current-over-card,
-// // //   .history-card {
-// // //     padding: 18px;
-// // //   }
-
-// // //   .section-heading {
-// // //     flex-direction: column;
-// // //   }
-
-// // //   .live-indicator {
-// // //     align-self: flex-start;
-// // //   }
-
-// // //   .score-hero-top {
-// // //     flex-direction: column;
-// // //   }
-
-// // //   .target-box {
-// // //     width: 100%;
-// // //     box-sizing: border-box;
-
-// // //     display: flex;
-// // //     justify-content: space-between;
-// // //     align-items: center;
-
-// // //     text-align: left;
-// // //   }
-
-// // //   .target-box strong {
-// // //     margin: 0;
-// // //   }
-
-// // //   .score-meta {
-// // //     gap: 7px;
-// // //   }
-
-// // //   .score-meta div {
-// // //     flex: 1;
-// // //     justify-content: center;
-// // //   }
-
-// // //   .start-match-card,
-// // //   .completed-match-card,
-// // //   .new-bowler-card {
-// // //     align-items: flex-start;
-// // //     flex-direction: column;
-// // //   }
-
-// // //   .start-match-content {
-// // //     width: 100%;
-// // //   }
-
-// // //   .primary-action-button,
-// // //   .secondary-action-button,
-// // //   .complete-button {
-// // //     width: 100%;
-// // //   }
-
-// // //   .new-bowler-form {
-// // //     width: 100%;
-// // //     flex-direction: column;
-// // //   }
-
-// // //   .new-bowler-form input,
-// // // .new-bowler-form select {
-// // //     width: 100%;
-// // //   }
-
-// // //   .new-bowler-form button {
-// // //     width: 100%;
-// // //     min-height: 44px;
-// // //   }
-
-// // //   .players-grid {
-// // //     grid-template-columns: 1fr;
-// // //   }
-
-// // //   .bowler-card {
-// // //     grid-column: auto;
-// // //   }
-
-// // //   .exception-quick-grid {
-// // //     grid-template-columns:
-// // //       repeat(2, minmax(0, 1fr));
-// // //   }
-
-// // //   .exception-input-grid {
-// // //     grid-template-columns: 1fr;
-// // //   }
-
-// // //   .wicket-type-field {
-// // //     max-width: 100%;
-// // //   }
-
-// // //   .exception-preview {
-// // //     grid-template-columns:
-// // //       1fr 1fr;
-// // //   }
-
-// // //   .exception-preview > div:first-child {
-// // //     grid-column: span 2;
-// // //   }
-
-// // //   .match-controls-card {
-// // //     flex-direction: column;
-// // //   }
-
-// // //   .match-controls-card button {
-// // //     width: 100%;
-// // //   }
-// // // }
-
-// // // /* =========================================================
-// // //    SMALL MOBILE
-// // // ========================================================= */
-
-// // // @media (max-width: 430px) {
-// // //   .page-brand p {
-// // //     display: none;
-// // //   }
-
-// // //   .score-hero h2 {
-// // //     font-size: 56px;
-// // //   }
-
-// // //   .score-meta {
-// // //     display: grid;
-
-// // //     grid-template-columns:
-// // //       1fr 1fr;
-// // //   }
-
-// // //   .score-meta div:last-child {
-// // //     grid-column: span 2;
-// // //   }
-
-// // //   .run-buttons {
-// // //     grid-template-columns:
-// // //       repeat(3, 1fr);
-
-// // //     gap: 8px;
-// // //   }
-
-// // //   .run-button {
-// // //     height: 58px;
-// // //   }
-
-// // //   .special-buttons {
-// // //     grid-template-columns: 1fr;
-// // //   }
-
-// // //   .exception-preview {
-// // //     grid-template-columns: 1fr;
-// // //   }
-
-// // //   .exception-preview > div:first-child {
-// // //     grid-column: auto;
-// // //   }
-
-// // //   .history-row {
-// // //     gap: 9px;
-// // //   }
-// // // }
-
-// // // /* =========================================================
-// // //    REDUCED MOTION
-// // // ========================================================= */
-
-// // // @media (prefers-reduced-motion: reduce) {
-// // //   *,
-// // //   *::before,
-// // //   *::after {
-// // //     animation-duration: 0.01ms !important;
-// // //     animation-iteration-count: 1 !important;
-// // //     transition-duration: 0.01ms !important;
-// // //     scroll-behavior: auto !important;
-// // //   }
-// // // }
-
-// // // @media (max-width: 700px) {
-// // //   .completed-result-banner {
-// // //     align-items: flex-start;
-// // //     flex-wrap: wrap;
-// // //   }
-
-// // //   .completed-result-content {
-// // //     min-width: calc(100% - 70px);
-// // //   }
-
-// // //   .completed-result-banner .secondary-action-button {
-// // //     width: 100%;
-// // //     justify-content: center;
-// // //   }
-
-// // //   .final-score-card {
-// // //     grid-template-columns: 1fr;
-// // //     gap: 16px;
-// // //   }
-
-// // //   .final-score-team:first-child,
-// // //   .final-score-team:last-child {
-// // //     text-align: center;
-// // //   }
-
-// // //   .final-score-vs {
-// // //     display: none;
-// // //   }
-// // // }
-// // // `}</style>
-// // //     </div>
-// // //   );
-// // // }

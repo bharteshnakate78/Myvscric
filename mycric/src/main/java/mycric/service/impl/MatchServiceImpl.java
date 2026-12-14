@@ -2,28 +2,41 @@
 package mycric.service.impl;
 
 import mycric.dto.MatchRequest;
+import mycric.dto.StartMatchRequest;
+
 import mycric.entity.Innings;
+import mycric.entity.Match;
 import mycric.entity.MatchBallRecord;
 import mycric.entity.Player;
-import mycric.entity.Match;
 import mycric.entity.Team;
 import mycric.entity.Tournament;
 
 import mycric.repository.InningsRepository;
 import mycric.repository.MatchBallRecordRepository;
-import mycric.repository.PlayerRepository;
 import mycric.repository.MatchRepository;
+import mycric.repository.PlayerRepository;
 import mycric.repository.ScoreRepository;
 import mycric.repository.TeamRepository;
 import mycric.repository.TournamentRepository;
 
 import mycric.service.MatchService;
+import mycric.service.TournamentAccessService;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 @Service
 @Transactional
@@ -50,8 +63,153 @@ public class MatchServiceImpl implements MatchService {
         @Autowired
         private PlayerRepository playerRepository;
 
+        @Autowired
+        private TournamentAccessService tournamentAccessService;
+
         // =========================================================
-        // SAVE MATCH
+        // ROLE CHECK
+        // =========================================================
+
+        private boolean isAssignedTournamentRole() {
+
+                Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+
+                if (authentication == null
+                                || !authentication.isAuthenticated()
+                                || "anonymousUser".equals(authentication.getPrincipal())) {
+                        return false;
+                }
+
+                return authentication.getAuthorities()
+                                .stream()
+                                .map(GrantedAuthority::getAuthority)
+                                .map(authority -> authority == null ? "" : authority.toUpperCase())
+                                .map(authority -> authority.startsWith("ROLE_")
+                                                ? authority.substring(5)
+                                                : authority)
+                                .anyMatch(role -> "ORGANIZER".equals(role)
+                                                || "SCORER".equals(role));
+        }
+
+        // =========================================================
+        // TOURNAMENT ACCESS CHECKS
+        // =========================================================
+
+        private void assertCanReadTournament(Long tournamentId) {
+
+                // if (tournamentId != null && isAssignedTournamentRole()) {
+                // tournamentAccessService.assertCanAccess(tournamentId);
+                if (isAssignedTournamentRole()) {
+                        tournamentAccessService.assertCanAccess(tournamentId);
+                }
+        }
+
+        private void assertCanManageTournament(Long tournamentId) {
+                tournamentAccessService.assertCanManage(tournamentId);
+        }
+
+        private void assertCanScoreMatch(Long tournamentId) {
+                tournamentAccessService.assertCanScore(tournamentId);
+        }
+
+        /*
+         * IMPORTANT:
+         * Do not call assertCanAccess() separately for every match
+         * while filtering a list.
+         *
+         * Fetch assigned IDs once and filter without throwing exceptions.
+         */
+        private Set<Long> getReadableTournamentIds() {
+
+                if (!isAssignedTournamentRole()) {
+                        return Collections.emptySet();
+                }
+
+                return tournamentAccessService
+                                .getCurrentUserAssignedTournamentIds();
+        }
+
+        private boolean belongsToAssignedTournament(
+                        Match match,
+                        Set<Long> assignedTournamentIds) {
+
+                return match != null
+                                && match.getTournament() != null
+                                && match.getTournament().getId() != null
+                                && assignedTournamentIds.contains(
+                                                match.getTournament().getId());
+        }
+
+        // =========================================================
+        // VALIDATE TEAM TOURNAMENT
+        // =========================================================
+
+        private void validateTeamTournament(
+                        Team team,
+                        Tournament tournament,
+                        String label) {
+
+                if (team == null || team.getId() == null) {
+                        throw new IllegalArgumentException(label + " is required");
+                }
+
+                if (team.getTournament() == null
+                                || team.getTournament().getId() == null
+                                || !team.getTournament().getId()
+                                                .equals(tournament.getId())) {
+
+                        throw new IllegalArgumentException(
+                                        label + " must belong to the selected tournament");
+                }
+        }
+
+        // =========================================================
+        // TOURNAMENT FORMAT -> MATCH OVERS
+        // =========================================================
+
+        private Integer getOversFromTournamentFormat(
+                        Tournament tournament) {
+
+                if (tournament == null) {
+                        throw new IllegalArgumentException(
+                                        "Tournament is required");
+                }
+
+                String format = tournament.getFormat();
+
+                if (format == null || format.isBlank()) {
+                        throw new IllegalArgumentException(
+                                        "Tournament format is required. Select T5, T10, T20, T25 or T50");
+                }
+
+                format = format.trim().toUpperCase();
+
+                switch (format) {
+
+                        case "T5":
+                                return 5;
+
+                        case "T10":
+                                return 10;
+
+                        case "T20":
+                                return 20;
+
+                        case "T25":
+                                return 25;
+
+                        case "T50":
+                                return 50;
+
+                        default:
+                                throw new IllegalArgumentException(
+                                                "Invalid tournament format: " + format
+                                                                + ". Allowed formats are T5, T10, T20, T25 and T50");
+                }
+        }
+
+        // =========================================================
+        // SAVE MATCH ENTITY
         // =========================================================
 
         @Override
@@ -60,6 +218,49 @@ public class MatchServiceImpl implements MatchService {
                 if (match == null) {
                         throw new IllegalArgumentException(
                                         "Match data cannot be null");
+                }
+
+                if (match.getTournament() == null
+                                || match.getTournament().getId() == null) {
+
+                        throw new IllegalArgumentException(
+                                        "Tournament is required");
+                }
+
+                Long tournamentId = match.getTournament().getId();
+
+                Tournament tournament = tournamentRepository
+                                .findById(tournamentId)
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Tournament not found: " + tournamentId));
+
+                assertCanManageTournament(tournament.getId());
+
+                match.setTournament(tournament);
+
+                validateTeamTournament(
+                                match.getTeamA(), tournament, "Team A");
+
+                validateTeamTournament(
+                                match.getTeamB(), tournament, "Team B");
+
+                match.setOvers(
+                                getOversFromTournamentFormat(tournament));
+
+                if (match.getTeamA() == null
+                                || match.getTeamB() == null
+                                || match.getTeamA().getId() == null
+                                || match.getTeamB().getId() == null) {
+
+                        throw new IllegalArgumentException(
+                                        "Team A and Team B are required");
+                }
+
+                if (match.getTeamA().getId()
+                                .equals(match.getTeamB().getId())) {
+
+                        throw new IllegalArgumentException(
+                                        "Team A and Team B must be different");
                 }
 
                 return matchRepository.save(match);
@@ -83,21 +284,20 @@ public class MatchServiceImpl implements MatchService {
         }
 
         // =========================================================
-        // CONVERT REQUEST -> MATCH
+        // CONVERT REQUEST TO MATCH
         // =========================================================
 
         private Match toMatch(MatchRequest request) {
 
-                if (request.getTournamentId() == null ||
-                                request.getTeamAId() == null ||
-                                request.getTeamBId() == null) {
+                if (request.getTournamentId() == null
+                                || request.getTeamAId() == null
+                                || request.getTeamBId() == null) {
 
                         throw new IllegalArgumentException(
                                         "Tournament, Team A and Team B are required");
                 }
 
-                if (request.getTeamAId().equals(
-                                request.getTeamBId())) {
+                if (request.getTeamAId().equals(request.getTeamBId())) {
 
                         throw new IllegalArgumentException(
                                         "Team A and Team B must be different");
@@ -121,35 +321,36 @@ public class MatchServiceImpl implements MatchService {
                                                 "Team B not found: "
                                                                 + request.getTeamBId()));
 
+                assertCanManageTournament(tournament.getId());
+
+                validateTeamTournament(teamA, tournament, "Team A");
+                validateTeamTournament(teamB, tournament, "Team B");
+
+                Integer tournamentOvers = getOversFromTournamentFormat(tournament);
+
                 Match match = new Match();
 
                 match.setName(request.getName());
-
                 match.setTournament(tournament);
-
                 match.setTeamA(teamA);
-
                 match.setTeamB(teamB);
-
                 match.setMatchDate(request.getMatchDate());
                 match.setTime(request.getTime());
+                match.setVenue(request.getVenue());
+                match.setMatchType(request.getMatchType());
+                match.setOvers(tournamentOvers);
 
-                match.setVenue(
-                                request.getVenue());
+                match.setStatus(
+                                request.getStatus() == null
+                                                || request.getStatus().isBlank()
+                                                                ? "SCHEDULED"
+                                                                : request.getStatus().trim().toUpperCase());
 
-                match.setMatchType(
-                                request.getMatchType());
-
-                match.setOvers(
-                                request.getOvers());
-
-                match.setStatus(request.getStatus() == null || request.getStatus().isBlank()
-                                ? "SCHEDULED"
-                                : request.getStatus().toUpperCase());
                 match.setTeam1Score(request.getTeam1Score());
                 match.setTeam2Score(request.getTeam2Score());
                 match.setResult(request.getResult());
                 match.setToss(request.getToss());
+                match.setWinner(request.getWinner());
 
                 return match;
         }
@@ -162,7 +363,21 @@ public class MatchServiceImpl implements MatchService {
         @Transactional(readOnly = true)
         public List<Match> getAllMatches() {
 
-                return matchRepository.findAll();
+                List<Match> matches = matchRepository.findAll();
+
+                // Public users, USER and ADMIN retain public read access.
+                if (!isAssignedTournamentRole()) {
+                        return matches;
+                }
+
+                // Fetch assigned IDs only once.
+                Set<Long> assignedTournamentIds = getReadableTournamentIds();
+
+                return matches.stream()
+                                .filter(match -> belongsToAssignedTournament(
+                                                match,
+                                                assignedTournamentIds))
+                                .toList();
         }
 
         // =========================================================
@@ -173,9 +388,19 @@ public class MatchServiceImpl implements MatchService {
         @Transactional(readOnly = true)
         public Match getMatchById(Long id) {
 
-                return matchRepository
+                Match match = matchRepository
                                 .findById(id)
                                 .orElse(null);
+
+                if (match != null) {
+
+                        assertCanReadTournament(
+                                        match.getTournament() == null
+                                                        ? null
+                                                        : match.getTournament().getId());
+                }
+
+                return match;
         }
 
         // =========================================================
@@ -184,10 +409,21 @@ public class MatchServiceImpl implements MatchService {
 
         @Override
         @Transactional(readOnly = true)
-        public List<Match> getMatchesByStatus(
-                        String status) {
+        public List<Match> getMatchesByStatus(String status) {
 
-                return matchRepository.findByStatusIgnoreCase(status);
+                List<Match> matches = matchRepository.findByStatusIgnoreCase(status);
+
+                if (!isAssignedTournamentRole()) {
+                        return matches;
+                }
+
+                Set<Long> assignedTournamentIds = getReadableTournamentIds();
+
+                return matches.stream()
+                                .filter(match -> belongsToAssignedTournament(
+                                                match,
+                                                assignedTournamentIds))
+                                .toList();
         }
 
         // =========================================================
@@ -199,50 +435,86 @@ public class MatchServiceImpl implements MatchService {
         public List<Match> getMatchesByTournament(
                         Long tournamentId) {
 
-                return matchRepository
-                                .findByTournamentId(tournamentId);
+                assertCanReadTournament(tournamentId);
+
+                return matchRepository.findByTournamentId(tournamentId);
         }
 
         // =========================================================
-        // UPDATE MATCH
+        // UPDATE MATCH ENTITY
         // =========================================================
 
         @Override
-        public Match updateMatch(
-                        Long id,
-                        Match match) {
+        public Match updateMatch(Long id, Match match) {
+
+                if (id == null) {
+                        throw new IllegalArgumentException(
+                                        "Match ID is required");
+                }
 
                 Match existingMatch = matchRepository
                                 .findById(id)
-                                .orElse(null);
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Match not found: " + id));
 
-                if (existingMatch == null) {
-                        return null;
+                if (match == null) {
+                        throw new IllegalArgumentException(
+                                        "Match data cannot be null");
                 }
 
-                existingMatch.setName(
-                                match.getName());
+                assertCanManageTournament(
+                                existingMatch.getTournament().getId());
 
-                existingMatch.setTeamA(
-                                match.getTeamA());
+                if (match.getTournament() != null
+                                && match.getTournament().getId() != null) {
 
-                existingMatch.setTeamB(
-                                match.getTeamB());
+                        assertCanManageTournament(
+                                        match.getTournament().getId());
+                }
 
-                existingMatch.setVenue(
-                                match.getVenue());
+                existingMatch.setName(match.getName());
 
-                existingMatch.setMatchDate(
-                                match.getMatchDate());
+                if (match.getTeamA() != null) {
+                        existingMatch.setTeamA(match.getTeamA());
+                }
 
-                existingMatch.setStatus(
-                                match.getStatus());
+                if (match.getTeamB() != null) {
+                        existingMatch.setTeamB(match.getTeamB());
+                }
 
-                existingMatch.setWinner(
-                                match.getWinner());
+                existingMatch.setVenue(match.getVenue());
+                existingMatch.setMatchDate(match.getMatchDate());
+                existingMatch.setStatus(match.getStatus());
+                existingMatch.setWinner(match.getWinner());
 
-                return matchRepository.save(
-                                existingMatch);
+                // Preserve existing tournament unless a new one is provided.
+                if (match.getTournament() != null
+                                && match.getTournament().getId() != null) {
+
+                        Tournament tournament = tournamentRepository
+                                        .findById(match.getTournament().getId())
+                                        .orElseThrow(() -> new IllegalArgumentException(
+                                                        "Tournament not found: "
+                                                                        + match.getTournament().getId()));
+
+                        existingMatch.setTournament(tournament);
+                }
+
+                validateTeamTournament(
+                                existingMatch.getTeamA(),
+                                existingMatch.getTournament(),
+                                "Team A");
+
+                validateTeamTournament(
+                                existingMatch.getTeamB(),
+                                existingMatch.getTournament(),
+                                "Team B");
+
+                existingMatch.setOvers(
+                                getOversFromTournamentFormat(
+                                                existingMatch.getTournament()));
+
+                return matchRepository.save(existingMatch);
         }
 
         // =========================================================
@@ -254,127 +526,208 @@ public class MatchServiceImpl implements MatchService {
                         Long id,
                         MatchRequest request) {
 
+                if (id == null) {
+                        throw new IllegalArgumentException(
+                                        "Match ID is required");
+                }
+
+                if (request == null) {
+                        throw new IllegalArgumentException(
+                                        "Match request cannot be null");
+                }
+
                 Match existing = matchRepository
                                 .findById(id)
                                 .orElseThrow(() -> new IllegalArgumentException(
                                                 "Match not found: " + id));
 
+                assertCanManageTournament(
+                                existing.getTournament().getId());
+
+                // A tied match is marked COMPLETED first and re-opened
+                // for a Super Over. Avoid counting player stats twice.
+                boolean previouslyTied = existing.getResult() != null
+                                && existing.getResult()
+                                                .toLowerCase()
+                                                .contains("tied");
+
                 boolean completingNow = !"COMPLETED".equalsIgnoreCase(existing.getStatus())
-                                && "COMPLETED".equalsIgnoreCase(request.getStatus());
+                                && request.getStatus() != null
+                                && "COMPLETED".equalsIgnoreCase(
+                                                request.getStatus())
+                                && !previouslyTied;
 
                 Match updated = toMatch(request);
 
-                existing.setName(
-                                updated.getName());
-
-                existing.setTournament(
-                                updated.getTournament());
-
-                existing.setTeamA(
-                                updated.getTeamA());
-
-                existing.setTeamB(
-                                updated.getTeamB());
-
+                existing.setName(updated.getName());
+                existing.setTournament(updated.getTournament());
+                existing.setTeamA(updated.getTeamA());
+                existing.setTeamB(updated.getTeamB());
                 existing.setMatchDate(updated.getMatchDate());
                 existing.setTime(updated.getTime());
-
-                existing.setVenue(
-                                updated.getVenue());
-
-                existing.setMatchType(
-                                updated.getMatchType());
-
+                existing.setVenue(updated.getVenue());
+                existing.setMatchType(updated.getMatchType());
                 existing.setOvers(updated.getOvers());
                 existing.setStatus(updated.getStatus());
                 existing.setTeam1Score(updated.getTeam1Score());
                 existing.setTeam2Score(updated.getTeam2Score());
                 existing.setResult(updated.getResult());
                 existing.setToss(updated.getToss());
+                existing.setWinner(updated.getWinner());
 
                 Match saved = matchRepository.save(existing);
+
                 if (completingNow) {
                         updateRegisteredPlayerStats(saved.getId());
                 }
+
                 return saved;
         }
 
-        /**
-         * Update career statistics once, when a match first changes to COMPLETED.
-         * Super Over innings (innings 3+) are excluded from standard career runs
-         * and wickets. A player is counted as having played if they batted or bowled
-         * at least one recorded delivery in the first two innings.
-         */
+        // =========================================================
+        // UPDATE REGISTERED PLAYER STATISTICS
+        // =========================================================
+
         private void updateRegisteredPlayerStats(Long matchId) {
+
                 List<MatchBallRecord> deliveries = ballRecordRepository.findByMatchId(matchId);
-                java.util.Map<Long, PlayerMatchDelta> deltas = new java.util.LinkedHashMap<>();
+
+                Map<Long, PlayerMatchDelta> deltas = new LinkedHashMap<>();
 
                 for (MatchBallRecord delivery : deliveries) {
-                        if (delivery.getInningsNumber() == null || delivery.getInningsNumber() > 2) {
+
+                        if (delivery.getInningsNumber() == null
+                                        || delivery.getInningsNumber() > 2) {
                                 continue;
                         }
 
-                        Player batter = findRegisteredPlayer(delivery.getStrikerName(), delivery.getBattingTeamId());
-                        if (batter != null) {
-                                PlayerMatchDelta delta = deltas.computeIfAbsent(
-                                                batter.getId(), ignored -> new PlayerMatchDelta(batter));
-                                delta.appeared = true;
-                                delta.runs += delivery.getBatsmanRuns();
-                        }
-
-                        Player nonStriker = findRegisteredPlayer(delivery.getNonStrikerName(),
+                        // BATTER
+                        Player batter = findRegisteredPlayer(
+                                        delivery.getStrikerName(),
                                         delivery.getBattingTeamId());
-                        if (nonStriker != null) {
+
+                        if (batter != null) {
+
                                 PlayerMatchDelta delta = deltas.computeIfAbsent(
-                                                nonStriker.getId(), ignored -> new PlayerMatchDelta(nonStriker));
+                                                batter.getId(),
+                                                ignored -> new PlayerMatchDelta(batter));
+
+                                delta.appeared = true;
+
+                                if (delivery.getBatsmanRuns() != null) {
+                                        delta.runs += delivery.getBatsmanRuns();
+                                }
+                        }
+
+                        // NON STRIKER
+                        Player nonStriker = findRegisteredPlayer(
+                                        delivery.getNonStrikerName(),
+                                        delivery.getBattingTeamId());
+
+                        if (nonStriker != null) {
+
+                                PlayerMatchDelta delta = deltas.computeIfAbsent(
+                                                nonStriker.getId(),
+                                                ignored -> new PlayerMatchDelta(nonStriker));
+
                                 delta.appeared = true;
                         }
 
-                        Player bowler = findRegisteredPlayer(delivery.getBowlerName(), delivery.getBowlingTeamId());
+                        // BOWLER
+                        Player bowler = findRegisteredPlayer(
+                                        delivery.getBowlerName(),
+                                        delivery.getBowlingTeamId());
+
                         if (bowler != null) {
+
                                 PlayerMatchDelta delta = deltas.computeIfAbsent(
-                                                bowler.getId(), ignored -> new PlayerMatchDelta(bowler));
+                                                bowler.getId(),
+                                                ignored -> new PlayerMatchDelta(bowler));
+
                                 delta.appeared = true;
-                                if (delivery.isWicket() && isBowlerCreditedWicket(delivery.getWicketType())) {
+
+                                if (delivery.isWicket()
+                                                && isBowlerCreditedWicket(
+                                                                delivery.getWicketType())) {
+
                                         delta.wickets++;
                                 }
                         }
                 }
 
+                // SAVE PLAYER STATISTICS
                 for (PlayerMatchDelta delta : deltas.values()) {
+
                         if (!delta.appeared) {
                                 continue;
                         }
+
                         Player player = delta.player;
+
                         player.setMatches(player.getMatches() + 1);
                         player.setRuns(player.getRuns() + delta.runs);
                         player.setWickets(player.getWickets() + delta.wickets);
+
                         playerRepository.save(player);
                 }
         }
 
-        private Player findRegisteredPlayer(String name, Long teamId) {
-                if (name == null || name.isBlank() || teamId == null) {
+        // =========================================================
+        // FIND REGISTERED PLAYER
+        // =========================================================
+
+        private Player findRegisteredPlayer(
+                        String name,
+                        Long teamId) {
+
+                if (name == null
+                                || name.isBlank()
+                                || teamId == null) {
+
                         return null;
                 }
-                return playerRepository.findByPlayerNameIgnoreCaseAndTeam_Id(name.trim(), teamId)
-                                .stream().findFirst().orElse(null);
+
+                return playerRepository
+                                .findByPlayerNameIgnoreCaseAndTeam_Id(
+                                                name.trim(),
+                                                teamId)
+                                .stream()
+                                .findFirst()
+                                .orElse(null);
         }
 
+        // =========================================================
+        // CHECK BOWLER CREDITED WICKET
+        // =========================================================
+
         private boolean isBowlerCreditedWicket(String wicketType) {
+
                 if (wicketType == null || wicketType.isBlank()) {
                         return true;
                 }
-                String type = wicketType.toUpperCase().replace('_', ' ').replace('-', ' ');
+
+                String type = wicketType
+                                .toUpperCase()
+                                .replace('_', ' ')
+                                .replace('-', ' ');
+
                 return !type.contains("RUN OUT")
                                 && !type.contains("RETIRED HURT")
                                 && !type.contains("OBSTRUCTING THE FIELD");
         }
 
+        // =========================================================
+        // PLAYER MATCH DELTA
+        // =========================================================
+
         private static class PlayerMatchDelta {
+
                 private final Player player;
+
                 private int runs;
+
                 private int wickets;
+
                 private boolean appeared;
 
                 private PlayerMatchDelta(Player player) {
@@ -382,238 +735,233 @@ public class MatchServiceImpl implements MatchService {
                 }
         }
 
-        // // =========================================================
-        // // START MATCH
-        // // =========================================================
-
-        // @Override
-        // public Match startMatch(Long matchId) {
-
-        // if (matchId == null) {
-        // throw new IllegalArgumentException(
-        // "Match ID is required");
-        // }
-
-        // // -----------------------------------------------------
-        // // Find match
-        // // -----------------------------------------------------
-
-        // Match match = matchRepository
-        // .findById(matchId)
-        // .orElseThrow(() -> new IllegalArgumentException(
-        // "Match not found: "
-        // + matchId));
-
-        // // -----------------------------------------------------
-        // // Check whether innings 1 already exists
-        // // -----------------------------------------------------
-
-        // Innings innings1 = inningsRepository
-        // .findByMatch_IdAndInningsNumber(
-        // matchId,
-        // 1)
-        // .orElse(null);
-
-        // // -----------------------------------------------------
-        // // Create innings 1 if it doesn't exist
-        // // -----------------------------------------------------
-
-        // if (innings1 == null) {
-
-        // innings1 = new Innings();
-
-        // innings1.setMatch(match);
-
-        // innings1.setInningsNumber(1);
-
-        // // Team A bats first
-        // innings1.setBattingTeam(
-        // match.getTeamA());
-
-        // // Team B bowls first
-        // innings1.setBowlingTeam(
-        // match.getTeamB());
-
-        // innings1.setRuns(0);
-
-        // innings1.setWickets(0);
-
-        // innings1.setOvers(0);
-
-        // innings1.setBalls(0);
-
-        // innings1.setTarget(null);
-
-        // innings1.setStatus("LIVE");
-
-        // inningsRepository.save(innings1);
-        // }
-
-        // // -----------------------------------------------------
-        // // Change match status
-        // // -----------------------------------------------------
-
-        // match.setStatus("LIVE");
-
-        // return matchRepository.save(match);
-        // }
         // =========================================================
-        // START MATCH
+        // START MATCH WITHOUT TOSS REQUEST
+        // =========================================================
+
+        @Override
+        public Match startMatch(Long matchId) {
+
+                return startMatch(matchId, null);
+        }
+
+        // =========================================================
+        // START MATCH WITH TOSS SELECTION
         // =========================================================
 
         @Override
         @Transactional
-        public Match startMatch(Long matchId) {
+        public Match startMatch(
+                        Long matchId,
+                        StartMatchRequest request) {
 
                 if (matchId == null) {
                         throw new IllegalArgumentException(
                                         "Match ID is required");
                 }
 
-                // ---------------------------------------------------------
-                // FIND MATCH
-                // ---------------------------------------------------------
+                if (request == null) {
+                        throw new IllegalArgumentException(
+                                        "Toss selection is required before starting the match");
+                }
 
                 Match match = matchRepository
                                 .findById(matchId)
                                 .orElseThrow(() -> new IllegalArgumentException(
                                                 "Match not found: " + matchId));
 
-                // ---------------------------------------------------------
-                // VALIDATE TEAMS
-                // ---------------------------------------------------------
+                assertCanScoreMatch(match.getTournament().getId());
 
-                if (match.getTeamA() == null ||
-                                match.getTeamB() == null) {
+                Team teamA = match.getTeamA();
+                Team teamB = match.getTeamB();
 
-                        throw new IllegalStateException(
-                                        "Match must have Team A and Team B before it can start");
-                }
-
-                if (match.getTeamA().getId() == null ||
-                                match.getTeamB().getId() == null) {
+                if (teamA == null || teamB == null
+                                || teamA.getId() == null
+                                || teamB.getId() == null) {
 
                         throw new IllegalStateException(
-                                        "Match teams must have valid IDs");
+                                        "Both teams must be assigned before starting the match");
                 }
 
-                if (match.getTeamA().getId()
-                                .equals(match.getTeamB().getId())) {
-
+                if (teamA.getId().equals(teamB.getId())) {
                         throw new IllegalStateException(
                                         "Team A and Team B must be different");
                 }
 
-                // ---------------------------------------------------------
-                // FIND FIRST INNINGS
-                // ---------------------------------------------------------
+                // TOSS WINNER
+                Long tossWinnerTeamId = request.getTossWinnerTeamId();
 
+                if (tossWinnerTeamId == null) {
+                        throw new IllegalArgumentException(
+                                        "Please select the team that won the toss");
+                }
+
+                // TOSS DECISION
+                String tossDecision = request.getTossDecision();
+
+                if (tossDecision == null || tossDecision.isBlank()) {
+                        throw new IllegalArgumentException(
+                                        "Please select BAT or BOWL");
+                }
+
+                tossDecision = tossDecision.trim().toUpperCase();
+
+                if (!"BAT".equals(tossDecision)
+                                && !"BOWL".equals(tossDecision)) {
+
+                        throw new IllegalArgumentException(
+                                        "Invalid toss decision. Use BAT or BOWL");
+                }
+
+                // VERIFY TOSS WINNER
+                Team tossWinner;
+
+                if (tossWinnerTeamId.equals(teamA.getId())) {
+
+                        tossWinner = teamA;
+
+                } else if (tossWinnerTeamId.equals(teamB.getId())) {
+
+                        tossWinner = teamB;
+
+                } else {
+
+                        throw new IllegalArgumentException(
+                                        "Toss winner must be one of the two teams in this match");
+                }
+
+                // DETERMINE BATTING AND BOWLING TEAMS
+                Team battingTeam;
+                Team bowlingTeam;
+
+                if ("BAT".equals(tossDecision)) {
+
+                        battingTeam = tossWinner;
+
+                        bowlingTeam = tossWinner.getId().equals(teamA.getId())
+                                        ? teamB
+                                        : teamA;
+
+                } else {
+
+                        bowlingTeam = tossWinner;
+
+                        battingTeam = tossWinner.getId().equals(teamA.getId())
+                                        ? teamB
+                                        : teamA;
+                }
+
+                // FIND OR CREATE FIRST INNINGS
                 Innings innings1 = inningsRepository
-                                .findByMatch_IdAndInningsNumber(
-                                                matchId,
-                                                1)
+                                .findByMatch_IdAndInningsNumber(matchId, 1)
                                 .orElse(null);
-
-                // ---------------------------------------------------------
-                // CREATE FIRST INNINGS
-                // ---------------------------------------------------------
 
                 if (innings1 == null) {
 
                         innings1 = new Innings();
 
                         innings1.setMatch(match);
-
                         innings1.setInningsNumber(1);
-
-                        /*
-                         * Team A bats first.
-                         */
-                        innings1.setBattingTeam(
-                                        match.getTeamA());
-
-                        /*
-                         * Team B bowls first.
-                         */
-                        innings1.setBowlingTeam(
-                                        match.getTeamB());
-
                         innings1.setRuns(0);
-
                         innings1.setWickets(0);
-
                         innings1.setOvers(0);
-
                         innings1.setBalls(0);
-
-                        /*
-                         * IMPORTANT:
-                         *
-                         * Previously this was NULL.
-                         *
-                         * But Innings.target is nullable=false.
-                         *
-                         * Therefore first innings uses target = 0.
-                         */
                         innings1.setTarget(0);
-
-                        innings1.setStatus("LIVE");
-
-                        inningsRepository.saveAndFlush(innings1);
 
                 } else {
 
-                        /*
-                         * Repair an old innings row if target
-                         * somehow contains NULL.
-                         */
+                        boolean scoringStarted = (innings1.getRuns() != null
+                                        && innings1.getRuns() > 0)
+                                        || (innings1.getBalls() != null
+                                                        && innings1.getBalls() > 0)
+                                        || (innings1.getWickets() != null
+                                                        && innings1.getWickets() > 0);
+
+                        boolean teamsChanged = innings1.getBattingTeam() == null
+                                        || innings1.getBowlingTeam() == null
+                                        || !Objects.equals(
+                                                        innings1.getBattingTeam().getId(),
+                                                        battingTeam.getId())
+                                        || !Objects.equals(
+                                                        innings1.getBowlingTeam().getId(),
+                                                        bowlingTeam.getId());
+
+                        if (scoringStarted && teamsChanged) {
+                                throw new IllegalStateException(
+                                                "Cannot change toss selection after scoring has started");
+                        }
+
                         if (innings1.getTarget() == null) {
                                 innings1.setTarget(0);
                         }
-
-                        innings1.setStatus("LIVE");
-
-                        inningsRepository.saveAndFlush(innings1);
                 }
 
-                // ---------------------------------------------------------
+                // SAVE TOSS TEAMS IN FIRST INNINGS
+                innings1.setBattingTeam(battingTeam);
+                innings1.setBowlingTeam(bowlingTeam);
+                innings1.setStatus("LIVE");
+
+                Innings savedInnings = inningsRepository.saveAndFlush(innings1);
+
                 // CREATE INITIAL SCORE
-                // ---------------------------------------------------------
-
-                /*
-                 * Create a scoreboard row immediately.
-                 *
-                 * This prevents:
-                 *
-                 * GET /api/scores/match/{id}
-                 *
-                 * from returning 404 after the match has started.
-                 */
-
-                if (scoreRepository
-                                .findByMatchId(matchId)
-                                .isEmpty()) {
+                if (scoreRepository.findByMatchId(matchId).isEmpty()) {
 
                         mycric.entity.Score score = new mycric.entity.Score();
 
                         score.setMatch(match);
-
                         score.setRuns(0);
-
                         score.setWickets(0);
-
                         score.setOvers(0);
 
                         scoreRepository.saveAndFlush(score);
                 }
 
-                // ---------------------------------------------------------
-                // UPDATE MATCH STATUS
-                // ---------------------------------------------------------
+                // SAVE TOSS INFORMATION
+                String tossInfo = request.getToss();
 
+                if (tossInfo == null || tossInfo.isBlank()) {
+
+                        tossInfo = tossWinner.getTeamName()
+                                        + " won the toss and elected to "
+                                        + ("BAT".equals(tossDecision) ? "bat" : "bowl")
+                                        + " first";
+                }
+
+                match.setToss(tossInfo.trim());
                 match.setStatus("LIVE");
 
-                return matchRepository.save(match);
+                Match savedMatch = matchRepository.saveAndFlush(match);
+
+                // DEBUG LOG
+                System.out.println("========== TOSS RESULT ==========");
+                System.out.println("Match ID: " + matchId);
+
+                System.out.println(
+                                "Toss Winner: "
+                                                + tossWinner.getTeamName()
+                                                + " | ID: "
+                                                + tossWinner.getId());
+
+                System.out.println("Decision: " + tossDecision);
+
+                System.out.println(
+                                "First Innings ID: " + savedInnings.getId());
+
+                System.out.println(
+                                "Batting Team: "
+                                                + battingTeam.getTeamName()
+                                                + " | ID: "
+                                                + battingTeam.getId());
+
+                System.out.println(
+                                "Bowling Team: "
+                                                + bowlingTeam.getTeamName()
+                                                + " | ID: "
+                                                + bowlingTeam.getId());
+
+                System.out.println("=================================");
+
+                return savedMatch;
         }
 
         // =========================================================
@@ -629,564 +977,25 @@ public class MatchServiceImpl implements MatchService {
                                         "Match ID is required");
                 }
 
-                Match match = matchRepository.findById(id)
+                Match match = matchRepository
+                                .findById(id)
                                 .orElseThrow(() -> new IllegalArgumentException(
                                                 "Match not found: " + id));
 
-                // Remove scoreboard records before the match to satisfy foreign keys.
+                assertCanManageTournament(
+                                match.getTournament().getId());
+
+                // Delete innings first.
                 inningsRepository
                                 .findByMatch_IdOrderByInningsNumberAsc(id)
                                 .forEach(inningsRepository::delete);
 
-                scoreRepository.findByMatchId(id)
+                // Delete score.
+                scoreRepository
+                                .findByMatchId(id)
                                 .ifPresent(scoreRepository::delete);
 
+                // Delete match.
                 matchRepository.delete(match);
         }
 }
-
-// package mycric.service.impl;
-
-// import mycric.dto.MatchRequest;
-// import mycric.entity.Innings;
-// import mycric.entity.Match;
-// import mycric.entity.Team;
-// import mycric.entity.Tournament;
-
-// import mycric.repository.InningsRepository;
-// import mycric.repository.MatchRepository;
-// import mycric.repository.ScoreRepository;
-// import mycric.repository.TeamRepository;
-// import mycric.repository.TournamentRepository;
-
-// import mycric.service.MatchService;
-
-// import org.springframework.beans.factory.annotation.Autowired;
-// import org.springframework.stereotype.Service;
-// import org.springframework.transaction.annotation.Transactional;
-
-// import java.util.List;
-
-// @Service
-// @Transactional
-// public class MatchServiceImpl implements MatchService {
-
-// @Autowired
-// private MatchRepository matchRepository;
-
-// @Autowired
-// private TeamRepository teamRepository;
-
-// @Autowired
-// private TournamentRepository tournamentRepository;
-
-// @Autowired
-// private InningsRepository inningsRepository;
-
-// @Autowired
-// private ScoreRepository scoreRepository;
-
-// // =========================================================
-// // SAVE MATCH
-// // =========================================================
-
-// @Override
-// public Match saveMatch(Match match) {
-
-// if (match == null) {
-// throw new IllegalArgumentException(
-// "Match data cannot be null");
-// }
-
-// return matchRepository.save(match);
-// }
-
-// // =========================================================
-// // CREATE MATCH FROM REQUEST
-// // =========================================================
-
-// @Override
-// public Match saveMatch(MatchRequest request) {
-
-// if (request == null) {
-// throw new IllegalArgumentException(
-// "Match request cannot be null");
-// }
-
-// Match match = toMatch(request);
-
-// return matchRepository.save(match);
-// }
-
-// // =========================================================
-// // CONVERT REQUEST -> MATCH
-// // =========================================================
-
-// private Match toMatch(MatchRequest request) {
-
-// if (request.getTournamentId() == null ||
-// request.getTeamAId() == null ||
-// request.getTeamBId() == null) {
-
-// throw new IllegalArgumentException(
-// "Tournament, Team A and Team B are required");
-// }
-
-// if (request.getTeamAId().equals(
-// request.getTeamBId())) {
-
-// throw new IllegalArgumentException(
-// "Team A and Team B must be different");
-// }
-
-// Tournament tournament = tournamentRepository
-// .findById(request.getTournamentId())
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Tournament not found: "
-// + request.getTournamentId()));
-
-// Team teamA = teamRepository
-// .findById(request.getTeamAId())
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Team A not found: "
-// + request.getTeamAId()));
-
-// Team teamB = teamRepository
-// .findById(request.getTeamBId())
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Team B not found: "
-// + request.getTeamBId()));
-
-// Match match = new Match();
-
-// match.setName(request.getName());
-
-// match.setTournament(tournament);
-
-// match.setTeamA(teamA);
-
-// match.setTeamB(teamB);
-
-// match.setMatchDate(request.getMatchDate());
-// match.setTime(request.getTime());
-
-// match.setVenue(
-// request.getVenue());
-
-// match.setMatchType(
-// request.getMatchType());
-
-// match.setOvers(
-// request.getOvers());
-
-// match.setStatus(request.getStatus() == null || request.getStatus().isBlank()
-// ? "SCHEDULED"
-// : request.getStatus().toUpperCase());
-// match.setTeam1Score(request.getTeam1Score());
-// match.setTeam2Score(request.getTeam2Score());
-// match.setResult(request.getResult());
-// match.setToss(request.getToss());
-
-// return match;
-// }
-
-// // =========================================================
-// // GET ALL MATCHES
-// // =========================================================
-
-// @Override
-// @Transactional(readOnly = true)
-// public List<Match> getAllMatches() {
-
-// return matchRepository.findAll();
-// }
-
-// // =========================================================
-// // GET MATCH BY ID
-// // =========================================================
-
-// @Override
-// @Transactional(readOnly = true)
-// public Match getMatchById(Long id) {
-
-// return matchRepository
-// .findById(id)
-// .orElse(null);
-// }
-
-// // =========================================================
-// // GET MATCHES BY STATUS
-// // =========================================================
-
-// @Override
-// @Transactional(readOnly = true)
-// public List<Match> getMatchesByStatus(
-// String status) {
-
-// return matchRepository.findByStatusIgnoreCase(status);
-// }
-
-// // =========================================================
-// // GET MATCHES BY TOURNAMENT
-// // =========================================================
-
-// @Override
-// @Transactional(readOnly = true)
-// public List<Match> getMatchesByTournament(
-// Long tournamentId) {
-
-// return matchRepository
-// .findByTournamentId(tournamentId);
-// }
-
-// // =========================================================
-// // UPDATE MATCH
-// // =========================================================
-
-// @Override
-// public Match updateMatch(
-// Long id,
-// Match match) {
-
-// Match existingMatch = matchRepository
-// .findById(id)
-// .orElse(null);
-
-// if (existingMatch == null) {
-// return null;
-// }
-
-// existingMatch.setName(
-// match.getName());
-
-// existingMatch.setTeamA(
-// match.getTeamA());
-
-// existingMatch.setTeamB(
-// match.getTeamB());
-
-// existingMatch.setVenue(
-// match.getVenue());
-
-// existingMatch.setMatchDate(
-// match.getMatchDate());
-
-// existingMatch.setStatus(
-// match.getStatus());
-
-// existingMatch.setWinner(
-// match.getWinner());
-
-// return matchRepository.save(
-// existingMatch);
-// }
-
-// // =========================================================
-// // UPDATE MATCH FROM REQUEST
-// // =========================================================
-
-// @Override
-// public Match updateMatch(
-// Long id,
-// MatchRequest request) {
-
-// Match existing = matchRepository
-// .findById(id)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Match not found: " + id));
-
-// Match updated = toMatch(request);
-
-// existing.setName(
-// updated.getName());
-
-// existing.setTournament(
-// updated.getTournament());
-
-// existing.setTeamA(
-// updated.getTeamA());
-
-// existing.setTeamB(
-// updated.getTeamB());
-
-// existing.setMatchDate(updated.getMatchDate());
-// existing.setTime(updated.getTime());
-
-// existing.setVenue(
-// updated.getVenue());
-
-// existing.setMatchType(
-// updated.getMatchType());
-
-// existing.setOvers(updated.getOvers());
-// existing.setStatus(updated.getStatus());
-// existing.setTeam1Score(updated.getTeam1Score());
-// existing.setTeam2Score(updated.getTeam2Score());
-// existing.setResult(updated.getResult());
-// existing.setToss(updated.getToss());
-
-// return matchRepository.save(existing);
-// }
-
-// // // =========================================================
-// // // START MATCH
-// // // =========================================================
-
-// // @Override
-// // public Match startMatch(Long matchId) {
-
-// // if (matchId == null) {
-// // throw new IllegalArgumentException(
-// // "Match ID is required");
-// // }
-
-// // // -----------------------------------------------------
-// // // Find match
-// // // -----------------------------------------------------
-
-// // Match match = matchRepository
-// // .findById(matchId)
-// // .orElseThrow(() -> new IllegalArgumentException(
-// // "Match not found: "
-// // + matchId));
-
-// // // -----------------------------------------------------
-// // // Check whether innings 1 already exists
-// // // -----------------------------------------------------
-
-// // Innings innings1 = inningsRepository
-// // .findByMatch_IdAndInningsNumber(
-// // matchId,
-// // 1)
-// // .orElse(null);
-
-// // // -----------------------------------------------------
-// // // Create innings 1 if it doesn't exist
-// // // -----------------------------------------------------
-
-// // if (innings1 == null) {
-
-// // innings1 = new Innings();
-
-// // innings1.setMatch(match);
-
-// // innings1.setInningsNumber(1);
-
-// // // Team A bats first
-// // innings1.setBattingTeam(
-// // match.getTeamA());
-
-// // // Team B bowls first
-// // innings1.setBowlingTeam(
-// // match.getTeamB());
-
-// // innings1.setRuns(0);
-
-// // innings1.setWickets(0);
-
-// // innings1.setOvers(0);
-
-// // innings1.setBalls(0);
-
-// // innings1.setTarget(null);
-
-// // innings1.setStatus("LIVE");
-
-// // inningsRepository.save(innings1);
-// // }
-
-// // // -----------------------------------------------------
-// // // Change match status
-// // // -----------------------------------------------------
-
-// // match.setStatus("LIVE");
-
-// // return matchRepository.save(match);
-// // }
-// // =========================================================
-// // START MATCH
-// // =========================================================
-
-// @Override
-// @Transactional
-// public Match startMatch(Long matchId) {
-
-// if (matchId == null) {
-// throw new IllegalArgumentException(
-// "Match ID is required");
-// }
-
-// // ---------------------------------------------------------
-// // FIND MATCH
-// // ---------------------------------------------------------
-
-// Match match = matchRepository
-// .findById(matchId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Match not found: " + matchId));
-
-// // ---------------------------------------------------------
-// // VALIDATE TEAMS
-// // ---------------------------------------------------------
-
-// if (match.getTeamA() == null ||
-// match.getTeamB() == null) {
-
-// throw new IllegalStateException(
-// "Match must have Team A and Team B before it can start");
-// }
-
-// if (match.getTeamA().getId() == null ||
-// match.getTeamB().getId() == null) {
-
-// throw new IllegalStateException(
-// "Match teams must have valid IDs");
-// }
-
-// if (match.getTeamA().getId()
-// .equals(match.getTeamB().getId())) {
-
-// throw new IllegalStateException(
-// "Team A and Team B must be different");
-// }
-
-// // ---------------------------------------------------------
-// // FIND FIRST INNINGS
-// // ---------------------------------------------------------
-
-// Innings innings1 = inningsRepository
-// .findByMatch_IdAndInningsNumber(
-// matchId,
-// 1)
-// .orElse(null);
-
-// // ---------------------------------------------------------
-// // CREATE FIRST INNINGS
-// // ---------------------------------------------------------
-
-// if (innings1 == null) {
-
-// innings1 = new Innings();
-
-// innings1.setMatch(match);
-
-// innings1.setInningsNumber(1);
-
-// /*
-// * Team A bats first.
-// */
-// innings1.setBattingTeam(
-// match.getTeamA());
-
-// /*
-// * Team B bowls first.
-// */
-// innings1.setBowlingTeam(
-// match.getTeamB());
-
-// innings1.setRuns(0);
-
-// innings1.setWickets(0);
-
-// innings1.setOvers(0);
-
-// innings1.setBalls(0);
-
-// /*
-// * IMPORTANT:
-// *
-// * Previously this was NULL.
-// *
-// * But Innings.target is nullable=false.
-// *
-// * Therefore first innings uses target = 0.
-// */
-// innings1.setTarget(0);
-
-// innings1.setStatus("LIVE");
-
-// inningsRepository.saveAndFlush(innings1);
-
-// } else {
-
-// /*
-// * Repair an old innings row if target
-// * somehow contains NULL.
-// */
-// if (innings1.getTarget() == null) {
-// innings1.setTarget(0);
-// }
-
-// innings1.setStatus("LIVE");
-
-// inningsRepository.saveAndFlush(innings1);
-// }
-
-// // ---------------------------------------------------------
-// // CREATE INITIAL SCORE
-// // ---------------------------------------------------------
-
-// /*
-// * Create a scoreboard row immediately.
-// *
-// * This prevents:
-// *
-// * GET /api/scores/match/{id}
-// *
-// * from returning 404 after the match has started.
-// */
-
-// if (scoreRepository
-// .findByMatchId(matchId)
-// .isEmpty()) {
-
-// mycric.entity.Score score = new mycric.entity.Score();
-
-// score.setMatch(match);
-
-// score.setRuns(0);
-
-// score.setWickets(0);
-
-// score.setOvers(0);
-
-// scoreRepository.saveAndFlush(score);
-// }
-
-// // ---------------------------------------------------------
-// // UPDATE MATCH STATUS
-// // ---------------------------------------------------------
-
-// match.setStatus("LIVE");
-
-// return matchRepository.save(match);
-// }
-
-// // =========================================================
-// // DELETE MATCH
-// // =========================================================
-
-// @Override
-// @Transactional
-// public void deleteMatch(Long id) {
-
-// if (id == null) {
-// throw new IllegalArgumentException(
-// "Match ID is required");
-// }
-
-// Match match = matchRepository.findById(id)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Match not found: " + id));
-
-// // Remove scoreboard records before the match to satisfy foreign keys.
-// inningsRepository
-// .findByMatch_IdOrderByInningsNumberAsc(id)
-// .forEach(inningsRepository::delete);
-
-// scoreRepository.findByMatchId(id)
-// .ifPresent(scoreRepository::delete);
-
-// matchRepository.delete(match);
-// }
-// }

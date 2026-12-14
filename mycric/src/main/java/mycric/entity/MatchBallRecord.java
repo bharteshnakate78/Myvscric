@@ -33,33 +33,152 @@ public class MatchBallRecord {
     @Column(name = "batsman_runs", nullable = false)
     private Integer batsmanRuns = 0;
 
+    @Column(name = "team_runs", nullable = false)
+    private Integer teamRuns = 0;
+
+    @Column(name = "ball_type")
+    private String ballType;
+
+    @Column(name = "legal_ball", nullable = false)
+    private boolean legalBall = true;
+
+    @Column(name = "description", length = 1000)
+    private String description;
+
     @Column(nullable = false)
     private boolean wicket;
 
     @Column(name = "wicket_type")
     private String wicketType;
+    
+    @Column(name = "dismissed_batter")
+    private String dismissedBatter;
 
-    public MatchBallRecord() {}
+    public String getDismissedBatter() {
+        return dismissedBatter;
+    }
 
-    public Long getId() { return id; }
-    public Long getMatchId() { return matchId; }
-    public void setMatchId(Long value) { this.matchId = value; }
-    public Integer getInningsNumber() { return inningsNumber; }
-    public void setInningsNumber(Integer value) { this.inningsNumber = value; }
-    public String getStrikerName() { return strikerName; }
-    public void setStrikerName(String value) { this.strikerName = value; }
-    public String getNonStrikerName() { return nonStrikerName; }
-    public void setNonStrikerName(String value) { this.nonStrikerName = value; }
-    public String getBowlerName() { return bowlerName; }
-    public void setBowlerName(String value) { this.bowlerName = value; }
-    public Long getBattingTeamId() { return battingTeamId; }
-    public void setBattingTeamId(Long value) { this.battingTeamId = value; }
-    public Long getBowlingTeamId() { return bowlingTeamId; }
-    public void setBowlingTeamId(Long value) { this.bowlingTeamId = value; }
-    public Integer getBatsmanRuns() { return batsmanRuns == null ? 0 : batsmanRuns; }
-    public void setBatsmanRuns(Integer value) { this.batsmanRuns = value == null ? 0 : value; }
-    public boolean isWicket() { return wicket; }
-    public void setWicket(boolean value) { this.wicket = value; }
-    public String getWicketType() { return wicketType; }
-    public void setWicketType(String value) { this.wicketType = value; }
+    public void setDismissedBatter(String dismissedBatter) {
+        this.dismissedBatter = dismissedBatter;
+    }
+
+    public MatchBallRecord() {
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public Long getMatchId() {
+        return matchId;
+    }
+
+    public void setMatchId(Long value) {
+        this.matchId = value;
+    }
+
+    public Integer getInningsNumber() {
+        return inningsNumber;
+    }
+
+    public void setInningsNumber(Integer value) {
+        this.inningsNumber = value;
+    }
+
+    public String getStrikerName() {
+        return strikerName;
+    }
+
+    public void setStrikerName(String value) {
+        this.strikerName = value;
+    }
+
+    public String getNonStrikerName() {
+        return nonStrikerName;
+    }
+
+    public void setNonStrikerName(String value) {
+        this.nonStrikerName = value;
+    }
+
+    public String getBowlerName() {
+        return bowlerName;
+    }
+
+    public void setBowlerName(String value) {
+        this.bowlerName = value;
+    }
+
+    public Long getBattingTeamId() {
+        return battingTeamId;
+    }
+
+    public void setBattingTeamId(Long value) {
+        this.battingTeamId = value;
+    }
+
+    public Long getBowlingTeamId() {
+        return bowlingTeamId;
+    }
+
+    public void setBowlingTeamId(Long value) {
+        this.bowlingTeamId = value;
+    }
+
+    public Integer getBatsmanRuns() {
+        return batsmanRuns == null ? 0 : batsmanRuns;
+    }
+
+    public void setBatsmanRuns(Integer value) {
+        this.batsmanRuns = value == null ? 0 : value;
+    }
+
+    public Integer getTeamRuns() {
+        return teamRuns == null ? 0 : teamRuns;
+    }
+
+    public void setTeamRuns(Integer value) {
+        this.teamRuns = value == null ? 0 : value;
+    }
+
+    public String getBallType() {
+        return ballType;
+    }
+
+    public void setBallType(String value) {
+        this.ballType = value;
+    }
+
+    public boolean isLegalBall() {
+        return legalBall;
+    }
+
+    public void setLegalBall(boolean value) {
+        this.legalBall = value;
+    }
+
+    public String getDescription() {
+        return description;
+    }
+
+    public void setDescription(String value) {
+        this.description = value;
+    }
+
+    public boolean isWicket() {
+        return wicket;
+    }
+
+    public void setWicket(boolean value) {
+        this.wicket = value;
+    }
+
+    public String getWicketType() {
+        return wicketType;
+    }
+
+    public void setWicketType(String value) {
+        this.wicketType = value;
+    }
+
 }

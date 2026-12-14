@@ -1,6 +1,7 @@
 package mycric.service;
 
 import mycric.dto.MatchRequest;
+import mycric.dto.StartMatchRequest;
 import mycric.entity.Match;
 
 import java.util.List;
@@ -30,32 +31,6 @@ public interface MatchService {
     // =========================================================
 
     Match startMatch(Long matchId);
+
+    Match startMatch(Long matchId, StartMatchRequest request);
 }
-
-// package mycric.service;
-
-// import mycric.entity.Match;
-// import mycric.dto.MatchRequest;
-// import java.util.List;
-
-// public interface MatchService {
-
-//     Match saveMatch(Match match);
-
-//     Match saveMatch(MatchRequest request);
-
-//     List<Match> getAllMatches();
-
-//     Match getMatchById(Long id);
-
-//     List<Match> getMatchesByStatus(String status);
-
-//     List<Match> getMatchesByTournament(Long tournamentId);
-
-//     Match updateMatch(Long id, Match match);
-
-//     Match updateMatch(Long id, MatchRequest request);
-
-//     void deleteMatch(Long id);
-
-// }

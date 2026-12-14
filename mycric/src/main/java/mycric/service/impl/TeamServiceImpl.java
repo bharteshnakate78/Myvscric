@@ -11,11 +11,14 @@ import mycric.repository.MatchRepository;
 import mycric.repository.InningsRepository;
 import mycric.repository.ScoreRepository;
 import mycric.service.TeamService;
+import mycric.service.TournamentAccessService;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
 @Transactional
@@ -26,23 +29,26 @@ public class TeamServiceImpl implements TeamService {
         private final MatchRepository matchRepository;
         private final InningsRepository inningsRepository;
         private final ScoreRepository scoreRepository;
+        private final TournamentAccessService tournamentAccessService;
 
         public TeamServiceImpl(
                         TeamRepository teamRepository,
                         TournamentRepository tournamentRepository,
                         MatchRepository matchRepository,
                         InningsRepository inningsRepository,
-                        ScoreRepository scoreRepository) {
+                        ScoreRepository scoreRepository,
+                        TournamentAccessService tournamentAccessService) {
 
                 this.teamRepository = teamRepository;
                 this.tournamentRepository = tournamentRepository;
                 this.matchRepository = matchRepository;
                 this.inningsRepository = inningsRepository;
                 this.scoreRepository = scoreRepository;
+                this.tournamentAccessService = tournamentAccessService;
         }
 
         // =========================================================
-        // CREATE TEAM
+        // CREATE TEAM - ADMIN / ASSIGNED ORGANIZER
         // =========================================================
 
         @Override
@@ -61,7 +67,6 @@ public class TeamServiceImpl implements TeamService {
                 }
 
                 if (request.getTournamentId() == null) {
-
                         throw new IllegalArgumentException(
                                         "Tournament ID is required");
                 }
@@ -72,24 +77,20 @@ public class TeamServiceImpl implements TeamService {
                                                 "Tournament not found with id: "
                                                                 + request.getTournamentId()));
 
+                // ADMIN can manage all; ORGANIZER only assigned tournament.
+                // SCORER / USER / anonymous are denied.
+                tournamentAccessService.assertCanManage(
+                                tournament.getId());
+
                 Team team = new Team();
 
-                // Basic team information
-                team.setTeamName(
-                                request.getTeamName().trim());
-
+                team.setTeamName(request.getTeamName().trim());
                 team.setShortName(clean(request.getShortName()));
-                team.setCaptain(
-                                clean(request.getCaptain()));
-
-                team.setCoach(
-                                clean(request.getCoach()));
+                team.setCaptain(clean(request.getCaptain()));
+                team.setCoach(clean(request.getCoach()));
                 team.setCity(clean(request.getCity()));
-
-                // Tournament relationship
                 team.setTournament(tournament);
 
-                // Save
                 Team savedTeam = teamRepository.save(team);
 
                 return convertToResponse(savedTeam);
@@ -97,15 +98,36 @@ public class TeamServiceImpl implements TeamService {
 
         // =========================================================
         // GET ALL TEAMS
+        // ADMIN / USER / GUEST -> PUBLIC ALL
+        // ORGANIZER / SCORER -> ASSIGNED ONLY
         // =========================================================
 
         @Override
         @Transactional(readOnly = true)
         public List<TeamResponse> getAllTeams() {
 
-                return teamRepository
-                                .findAllByOrderByTeamNameAsc()
-                                .stream()
+                List<Team> teams = teamRepository.findAllByOrderByTeamNameAsc();
+
+                if (tournamentAccessService
+                                .shouldRestrictToAssignedTournaments()) {
+
+                        Set<Long> assignedIds = tournamentAccessService
+                                        .getCurrentUserAssignedTournamentIds();
+
+                        if (assignedIds == null || assignedIds.isEmpty()) {
+                                return List.of();
+                        }
+
+                        return teams.stream()
+                                        .filter(team -> team.getTournament() != null &&
+                                                        team.getTournament().getId() != null &&
+                                                        assignedIds.contains(
+                                                                        team.getTournament().getId()))
+                                        .map(this::convertToResponse)
+                                        .toList();
+                }
+
+                return teams.stream()
                                 .map(this::convertToResponse)
                                 .toList();
         }
@@ -123,10 +145,11 @@ public class TeamServiceImpl implements TeamService {
                                         "Team ID cannot be null");
                 }
 
-                Team team = teamRepository
-                                .findById(id)
+                Team team = teamRepository.findById(id)
                                 .orElseThrow(() -> new RuntimeException(
                                                 "Team not found with id: " + id));
+
+                assertReadable(team);
 
                 return convertToResponse(team);
         }
@@ -145,15 +168,20 @@ public class TeamServiceImpl implements TeamService {
                                         "Tournament ID cannot be null");
                 }
 
-                return teamRepository
-                                .findByTournamentId(tournamentId)
+                if (tournamentAccessService
+                                .shouldRestrictToAssignedTournaments()) {
+
+                        tournamentAccessService.assertCanAccess(tournamentId);
+                }
+
+                return teamRepository.findByTournamentId(tournamentId)
                                 .stream()
                                 .map(this::convertToResponse)
                                 .toList();
         }
 
         // =========================================================
-        // UPDATE TEAM
+        // UPDATE TEAM - ADMIN / ASSIGNED ORGANIZER
         // =========================================================
 
         @Override
@@ -171,10 +199,18 @@ public class TeamServiceImpl implements TeamService {
                                         "Team request cannot be null");
                 }
 
-                Team existingTeam = teamRepository
-                                .findById(id)
+                Team existingTeam = teamRepository.findById(id)
                                 .orElseThrow(() -> new RuntimeException(
                                                 "Team not found with id: " + id));
+
+                // Verify access to the current team's tournament.
+                if (existingTeam.getTournament() == null) {
+                        throw new IllegalStateException(
+                                        "Team is not assigned to a tournament");
+                }
+
+                tournamentAccessService.assertCanManage(
+                                existingTeam.getTournament().getId());
 
                 // Team name
                 if (request.getTeamName() != null &&
@@ -184,23 +220,27 @@ public class TeamServiceImpl implements TeamService {
                                         request.getTeamName().trim());
                 }
 
-                // Captain
+                // Captain / short name
                 if (request.getCaptain() != null) {
 
-                        existingTeam.setShortName(clean(request.getShortName()));
+                        existingTeam.setShortName(
+                                        clean(request.getShortName()));
+
                         existingTeam.setCaptain(
                                         clean(request.getCaptain()));
                 }
 
-                // Coach
+                // Coach / city
                 if (request.getCoach() != null) {
 
                         existingTeam.setCoach(
                                         clean(request.getCoach()));
-                        existingTeam.setCity(clean(request.getCity()));
+
+                        existingTeam.setCity(
+                                        clean(request.getCity()));
                 }
 
-                // Tournament
+                // Tournament change
                 if (request.getTournamentId() != null) {
 
                         Tournament tournament = tournamentRepository
@@ -208,6 +248,10 @@ public class TeamServiceImpl implements TeamService {
                                         .orElseThrow(() -> new RuntimeException(
                                                         "Tournament not found with id: "
                                                                         + request.getTournamentId()));
+
+                        // Also verify access to the destination tournament.
+                        tournamentAccessService.assertCanManage(
+                                        tournament.getId());
 
                         existingTeam.setTournament(tournament);
                 }
@@ -218,22 +262,67 @@ public class TeamServiceImpl implements TeamService {
         }
 
         // =========================================================
-        // DELETE TEAM
+        // DELETE TEAM - ADMIN / ASSIGNED ORGANIZER
         // =========================================================
 
         @Override
         public void deleteTeam(Long id) {
-                if (id == null) throw new IllegalArgumentException("Team ID cannot be null");
-                Team team = teamRepository.findById(id).orElseThrow(() -> new RuntimeException("Team not found with id: " + id));
-                // Matches/innings reference the team; those must be removed first.
-                // Dependencies are handled by MatchService in normal flows, but we delete here transactionally.
+
+                if (id == null) {
+                        throw new IllegalArgumentException(
+                                        "Team ID cannot be null");
+                }
+
+                Team team = teamRepository.findById(id)
+                                .orElseThrow(() -> new RuntimeException(
+                                                "Team not found with id: " + id));
+
+                if (team.getTournament() == null) {
+                        throw new IllegalStateException(
+                                        "Team is not assigned to a tournament");
+                }
+
+                tournamentAccessService.assertCanManage(
+                                team.getTournament().getId());
+
+                // Delete related matches, innings and scores first.
                 for (var match : matchRepository.findByTeamAIdOrTeamBId(id, id)) {
+
                         Long matchId = match.getId();
-                        inningsRepository.findByMatch_IdOrderByInningsNumberAsc(matchId).forEach(inningsRepository::delete);
-                        scoreRepository.findByMatchId(matchId).ifPresent(scoreRepository::delete);
+
+                        inningsRepository
+                                        .findByMatch_IdOrderByInningsNumberAsc(matchId)
+                                        .forEach(inningsRepository::delete);
+
+                        scoreRepository.findByMatchId(matchId)
+                                        .ifPresent(scoreRepository::delete);
+
                         matchRepository.delete(match);
                 }
+
                 teamRepository.delete(team);
+        }
+
+        // =========================================================
+        // CHECK READ ACCESS
+        // =========================================================
+
+        private void assertReadable(Team team) {
+
+                if (!tournamentAccessService
+                                .shouldRestrictToAssignedTournaments()) {
+                        return;
+                }
+
+                if (team.getTournament() == null ||
+                                team.getTournament().getId() == null) {
+
+                        throw new org.springframework.security.access.AccessDeniedException(
+                                        "Team is not assigned to an accessible tournament");
+                }
+
+                tournamentAccessService.assertCanAccess(
+                                team.getTournament().getId());
         }
 
         // =========================================================
@@ -244,24 +333,12 @@ public class TeamServiceImpl implements TeamService {
 
                 TeamResponse response = new TeamResponse();
 
-                // -----------------------------------------------------
-                // BASIC TEAM DATA
-                // -----------------------------------------------------
-
                 response.setId(team.getId());
-
                 response.setTeamName(team.getTeamName());
                 response.setShortName(team.getShortName());
-
-                response.setCaptain(
-                                team.getCaptain());
-
+                response.setCaptain(team.getCaptain());
                 response.setCoach(team.getCoach());
                 response.setCity(team.getCity());
-
-                // -----------------------------------------------------
-                // TOURNAMENT DATA
-                // -----------------------------------------------------
 
                 if (team.getTournament() != null) {
 
@@ -277,23 +354,14 @@ public class TeamServiceImpl implements TeamService {
                         response.setTournamentName(null);
                 }
 
-                // -----------------------------------------------------
-                // DEFAULT VALUES
-                // -----------------------------------------------------
+                response.setPlayersCount(
+                                team.getPlayers() == null
+                                                ? 0
+                                                : team.getPlayers().size());
 
-                /*
-                 * Your current Team entity/service does not appear to
-                 * contain player/match statistics directly.
-                 *
-                 * Therefore return safe default values instead of
-                 * causing NullPointerException.
-                 */
-
-                response.setPlayersCount(team.getPlayers() == null ? 0 : team.getPlayers().size());
                 response.setMatches(0);
                 response.setWins(0);
                 response.setLosses(0);
-
                 response.setStatus("ACTIVE");
 
                 return response;
@@ -311,8 +379,6 @@ public class TeamServiceImpl implements TeamService {
 
                 String result = value.trim();
 
-                return result.isEmpty()
-                                ? null
-                                : result;
+                return result.isEmpty() ? null : result;
         }
 }

@@ -24,6 +24,8 @@ public class ScoreRequest {
 
     private Boolean legalBall;
 
+    private String dismissedBatter;
+
     public ScoreRequest() {
     }
 
@@ -113,5 +115,13 @@ public class ScoreRequest {
 
     public void setLegalBall(Boolean legalBall) {
         this.legalBall = legalBall;
+    }
+
+    public String getDismissedBatter() {
+        return dismissedBatter;
+    }
+
+    public void setDismissedBatter(String dismissedBatter) {
+        this.dismissedBatter = dismissedBatter;
     }
 }

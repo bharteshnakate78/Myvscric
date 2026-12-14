@@ -2,6 +2,7 @@ package mycric.service;
 
 import mycric.dto.ScoreRequest;
 import mycric.entity.Score;
+import mycric.entity.MatchBallRecord;
 
 import java.util.List;
 import java.util.Optional;
@@ -13,6 +14,10 @@ public interface ScoreService {
     List<Score> getAllScores();
 
     Optional<Score> getScoreByMatch(Long matchId);
+
+    List<MatchBallRecord> getBallHistory(Long matchId);
+
+    Score updateActivePlayers(Long matchId, ScoreRequest request);
 
     Score createScore(Long matchId, ScoreRequest request);
 

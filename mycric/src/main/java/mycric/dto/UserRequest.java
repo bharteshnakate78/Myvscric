@@ -1,16 +1,17 @@
 
 package mycric.dto;
 
+import mycric.entity.Role;
+import java.util.List;
+
 public class UserRequest {
 
     private String name;
     private String email;
     private String password;
-    private String role;
+    private Role role;
     private String status;
-
-    public UserRequest() {
-    }
+    private List<Long> tournamentIds;
 
     public String getName() {
         return name;
@@ -36,11 +37,11 @@ public class UserRequest {
         this.password = password;
     }
 
-    public String getRole() {
+    public Role getRole() {
         return role;
     }
 
-    public void setRole(String role) {
+    public void setRole(Role role) {
         this.role = role;
     }
 
@@ -50,5 +51,13 @@ public class UserRequest {
 
     public void setStatus(String status) {
         this.status = status;
+    }
+
+    public List<Long> getTournamentIds() {
+        return tournamentIds;
+    }
+
+    public void setTournamentIds(List<Long> tournamentIds) {
+        this.tournamentIds = tournamentIds;
     }
 }

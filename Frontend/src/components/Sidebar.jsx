@@ -1,5 +1,6 @@
 import React from "react";
 import { NavLink, useNavigate } from "react-router-dom";
+
 import {
   LayoutDashboard,
   Trophy,
@@ -13,7 +14,9 @@ import {
   Activity,
   ChevronRight,
 } from "lucide-react";
+
 import { ROLES, getStoredRole } from "../constants/roles";
+import "./Sidebar.css";
 
 function Sidebar({ mobileOpen, setMobileOpen }) {
   const navigate = useNavigate();
@@ -28,10 +31,19 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
 
   const role = getStoredRole();
 
+  // Correct dashboard route according to role
+  const dashboardPath =
+    {
+      [ROLES.ADMIN]: "/admin",
+      [ROLES.ORGANIZER]: "/organizer",
+      [ROLES.SCORER]: "/scorer",
+      [ROLES.USER]: "/dashboard",
+    }[role] || "/dashboard";
+
   const menuItems = [
     {
       label: "Dashboard",
-      path: role === ROLES.ADMIN ? "/admin" : "/dashboard",
+      path: dashboardPath,
       icon: LayoutDashboard,
       roles: [ROLES.ADMIN, ROLES.ORGANIZER, ROLES.SCORER, ROLES.USER],
     },
@@ -75,6 +87,10 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
 
   const visibleItems = menuItems.filter((item) => item.roles.includes(role));
 
+  const handleNavigation = () => {
+    setMobileOpen?.(false);
+  };
+
   const handleLogout = () => {
     localStorage.removeItem("token");
     localStorage.removeItem("user");
@@ -86,14 +102,15 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
 
   return (
     <>
-      {/* Mobile Overlay */}
       {mobileOpen && (
-        <div className="sidebar-overlay" onClick={() => setMobileOpen(false)} />
+        <div
+          className="sidebar-overlay active"
+          onClick={() => setMobileOpen?.(false)}
+        />
       )}
 
       <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
-        {/* ================= LOGO ================= */}
-
+        {/* LOGO */}
         <div className="sidebar-logo">
           <div className="logo-mark">
             <Trophy size={22} strokeWidth={2.5} />
@@ -105,15 +122,16 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
           </div>
 
           <button
+            type="button"
             className="sidebar-close"
-            onClick={() => setMobileOpen(false)}
+            onClick={() => setMobileOpen?.(false)}
+            aria-label="Close sidebar"
           >
             <X size={20} />
           </button>
         </div>
 
-        {/* ================= LIVE STATUS ================= */}
-
+        {/* LIVE STATUS */}
         <div className="sidebar-live">
           <span className="live-dot"></span>
 
@@ -125,8 +143,7 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
           <Activity size={16} />
         </div>
 
-        {/* ================= NAVIGATION ================= */}
-
+        {/* NAVIGATION */}
         <div className="sidebar-section-title">MAIN MENU</div>
 
         <nav className="sidebar-nav">
@@ -137,7 +154,8 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
               <NavLink
                 key={item.path}
                 to={item.path}
-                onClick={() => setMobileOpen?.(false)}
+                end={item.label === "Dashboard"}
+                onClick={handleNavigation}
                 className={({ isActive }) =>
                   `sidebar-link ${isActive ? "active" : ""}`
                 }
@@ -152,11 +170,9 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
           })}
         </nav>
 
-        {/* ================= BOTTOM ================= */}
-
+        {/* BOTTOM */}
         <div className="sidebar-bottom">
-          {/* User Profile */}
-
+          {/* PROFILE */}
           <div className="sidebar-profile">
             <div className="profile-avatar">
               {user?.name?.charAt(0)?.toUpperCase() || "U"}
@@ -164,16 +180,17 @@ function Sidebar({ mobileOpen, setMobileOpen }) {
 
             <div className="profile-info">
               <strong>{user?.name || "User"}</strong>
-
-              <span>{role}</span>
+              <span>{role || "USER"}</span>
             </div>
           </div>
 
-          {/* Logout */}
-
-          <button className="sidebar-logout" onClick={handleLogout}>
+          {/* LOGOUT */}
+          <button
+            type="button"
+            className="sidebar-logout"
+            onClick={handleLogout}
+          >
             <LogOut size={18} />
-
             <span>Logout</span>
           </button>
         </div>

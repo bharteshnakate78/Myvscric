@@ -1,3 +1,4 @@
+
 package mycric.config;
 
 import mycric.security.JwtAuthenticationFilter;
@@ -34,24 +35,14 @@ public class SecurityConfig {
 
         private final JwtAuthenticationFilter jwtAuthenticationFilter;
 
-        public SecurityConfig(
-                        JwtAuthenticationFilter jwtAuthenticationFilter) {
-
+        public SecurityConfig(JwtAuthenticationFilter jwtAuthenticationFilter) {
                 this.jwtAuthenticationFilter = jwtAuthenticationFilter;
         }
-
-        // =========================================================
-        // PASSWORD ENCODER
-        // =========================================================
 
         @Bean
         public PasswordEncoder passwordEncoder() {
                 return new BCryptPasswordEncoder();
         }
-
-        // =========================================================
-        // AUTHENTICATION PROVIDER
-        // =========================================================
 
         @Bean
         public AuthenticationProvider authenticationProvider(
@@ -59,361 +50,188 @@ public class SecurityConfig {
                         PasswordEncoder passwordEncoder) {
 
                 DaoAuthenticationProvider provider = new DaoAuthenticationProvider();
-
                 provider.setUserDetailsService(userDetailsService);
                 provider.setPasswordEncoder(passwordEncoder);
 
                 return provider;
         }
 
-        // =========================================================
-        // AUTHENTICATION MANAGER
-        // =========================================================
-
         @Bean
         public AuthenticationManager authenticationManager(
-                        AuthenticationConfiguration configuration)
-                        throws Exception {
-
+                        AuthenticationConfiguration configuration) throws Exception {
                 return configuration.getAuthenticationManager();
         }
-
-        // =========================================================
-        // SECURITY FILTER CHAIN
-        // =========================================================
 
         @Bean
         public SecurityFilterChain securityFilterChain(
                         HttpSecurity http,
                         AuthenticationProvider authenticationProvider,
-                        CorsConfigurationSource corsConfigurationSource)
-                        throws Exception {
+                        CorsConfigurationSource corsConfigurationSource) throws Exception {
 
                 http
-
-                                // -------------------------------------------------
-                                // CSRF
-                                // -------------------------------------------------
-
                                 .csrf(csrf -> csrf.disable())
-
-                                // -------------------------------------------------
-                                // CORS
-                                // -------------------------------------------------
 
                                 .cors(cors -> cors.configurationSource(corsConfigurationSource))
 
-                                // -------------------------------------------------
-                                // SESSION
-                                // -------------------------------------------------
-
-                                .sessionManagement(session -> session.sessionCreationPolicy(
-                                                SessionCreationPolicy.STATELESS))
-
-                                // -------------------------------------------------
-                                // EXCEPTION HANDLING
-                                // -------------------------------------------------
+                                .sessionManagement(session -> session
+                                                .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
 
                                 .exceptionHandling(exceptions -> exceptions
-
-                                                .authenticationEntryPoint(
-                                                                (request, response, exception) -> response.sendError(
-                                                                                HttpServletResponse.SC_UNAUTHORIZED))
-
-                                                .accessDeniedHandler(
-                                                                (request, response, exception) -> response.sendError(
-                                                                                HttpServletResponse.SC_FORBIDDEN)))
-
-                                // -------------------------------------------------
-                                // AUTHORIZATION
-                                // -------------------------------------------------
+                                                .authenticationEntryPoint((request, response, exception) -> response
+                                                                .sendError(HttpServletResponse.SC_UNAUTHORIZED))
+                                                .accessDeniedHandler((request, response, exception) -> response
+                                                                .sendError(HttpServletResponse.SC_FORBIDDEN)))
 
                                 .authorizeHttpRequests(auth -> auth
 
-                                                // =================================================
-                                                // CORS PREFLIGHT
-                                                // =================================================
+                                                // CORS
+                                                .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
 
-                                                .requestMatchers(
-                                                                HttpMethod.OPTIONS,
-                                                                "/**")
-                                                .permitAll()
+                                                // Public endpoints
+                                                .requestMatchers("/", "/api/test").permitAll()
+                                                .requestMatchers("/api/auth/**").permitAll()
 
-                                                // =================================================
-                                                // HOME / HEALTH
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                "/",
-                                                                "/api/test")
-                                                .permitAll()
-
-                                                // =================================================
-                                                // AUTH
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                "/api/auth/**")
-                                                .permitAll()
-
-                                                // =================================================
-                                                // SWAGGER
-                                                // =================================================
-
+                                                // Swagger
                                                 .requestMatchers(
                                                                 "/swagger-ui/**",
                                                                 "/swagger-ui.html",
                                                                 "/v3/api-docs/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // WEBSOCKET
-                                                // =================================================
+                                                // WebSocket
+                                                .requestMatchers("/ws/**").permitAll()
 
-                                                .requestMatchers(
-                                                                "/ws/**")
+                                                // Public GET APIs
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/tournaments", "/api/tournaments/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // PUBLIC GET - TOURNAMENTS
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                HttpMethod.GET,
-                                                                "/api/tournaments",
-                                                                "/api/tournaments/**")
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/teams", "/api/teams/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // PUBLIC GET - TEAMS
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                HttpMethod.GET,
-                                                                "/api/teams",
-                                                                "/api/teams/**")
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/players", "/api/players/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // PUBLIC GET - PLAYERS
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                HttpMethod.GET,
-                                                                "/api/players",
-                                                                "/api/players/**")
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/matches", "/api/matches/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // PUBLIC GET - MATCHES
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                HttpMethod.GET,
-                                                                "/api/matches",
-                                                                "/api/matches/**")
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/scores", "/api/scores/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // PUBLIC GET - SCORES
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                HttpMethod.GET,
-                                                                "/api/scores",
-                                                                "/api/scores/**")
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/innings", "/api/innings/**")
                                                 .permitAll()
 
-                                                // =================================================
-                                                // PUBLIC GET - INNINGS
-                                                // =================================================
+                                                // User management - ADMIN only
+                                                .requestMatchers("/api/admin/users/**").hasRole("ADMIN")
+                                                .requestMatchers("/api/users/**").hasRole("ADMIN")
 
-                                                .requestMatchers(
-                                                                HttpMethod.GET,
-                                                                "/api/innings",
-                                                                "/api/innings/**")
-                                                .permitAll()
-
-                                                // =================================================
-                                                // ADMIN USER MANAGEMENT
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                "/api/admin/users/**")
+                                                // Tournament management - ADMIN only
+                                                .requestMatchers(HttpMethod.POST,
+                                                                "/api/tournaments", "/api/tournaments/**")
                                                 .hasRole("ADMIN")
 
-                                                // =================================================
-                                                // USER MANAGEMENT
-                                                // =================================================
-
-                                                .requestMatchers(
-                                                                "/api/users/**")
+                                                .requestMatchers(HttpMethod.PUT,
+                                                                "/api/tournaments", "/api/tournaments/**")
                                                 .hasRole("ADMIN")
 
-                                                // =================================================
-                                                // TOURNAMENT WRITE ACCESS
-                                                // =================================================
+                                                .requestMatchers(HttpMethod.PATCH,
+                                                                "/api/tournaments", "/api/tournaments/**")
+                                                .hasRole("ADMIN")
 
-                                                .requestMatchers(
-                                                                HttpMethod.POST,
-                                                                "/api/tournaments",
-                                                                "/api/tournaments/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.DELETE,
+                                                                "/api/tournaments", "/api/tournaments/**")
+                                                .hasRole("ADMIN")
 
-                                                .requestMatchers(
-                                                                HttpMethod.PUT,
-                                                                "/api/tournaments/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                // Team management - ADMIN and ORGANIZER
+                                                .requestMatchers(HttpMethod.POST,
+                                                                "/api/teams", "/api/teams/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.DELETE,
-                                                                "/api/tournaments/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.PUT,
+                                                                "/api/teams", "/api/teams/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                // =================================================
-                                                // TEAM WRITE ACCESS
-                                                // =================================================
+                                                .requestMatchers(HttpMethod.PATCH,
+                                                                "/api/teams", "/api/teams/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.POST,
-                                                                "/api/teams",
-                                                                "/api/teams/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.DELETE,
+                                                                "/api/teams", "/api/teams/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.PUT,
-                                                                "/api/teams",
-                                                                "/api/teams/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                // Player management - ADMIN and ORGANIZER
+                                                .requestMatchers(HttpMethod.POST,
+                                                                "/api/players", "/api/players/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.DELETE,
-                                                                "/api/teams",
-                                                                "/api/teams/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.PUT,
+                                                                "/api/players", "/api/players/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                // =================================================
-                                                // PLAYER WRITE ACCESS
-                                                // =================================================
+                                                .requestMatchers(HttpMethod.PATCH,
+                                                                "/api/players", "/api/players/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.POST,
-                                                                "/api/players",
-                                                                "/api/players/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER")
+                                                .requestMatchers(HttpMethod.DELETE,
+                                                                "/api/players", "/api/players/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.PUT,
-                                                                "/api/players",
-                                                                "/api/players/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER")
+                                                // Match write endpoints.
+                                                // SCORER is included because match scoring/start
+                                                // endpoints may also be under /api/matches/**.
+                                                // MatchServiceImpl must separately deny SCORER
+                                                // from creating, editing or deleting matches.
+                                                .requestMatchers(HttpMethod.POST,
+                                                                "/api/matches", "/api/matches/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.DELETE,
-                                                                "/api/players",
-                                                                "/api/players/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER")
+                                                .requestMatchers(HttpMethod.PUT,
+                                                                "/api/matches", "/api/matches/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                // =================================================
-                                                // MATCH WRITE ACCESS
-                                                // =================================================
+                                                .requestMatchers(HttpMethod.PATCH,
+                                                                "/api/matches", "/api/matches/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.POST,
-                                                                "/api/matches",
-                                                                "/api/matches/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.DELETE,
+                                                                "/api/matches", "/api/matches/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.PUT,
-                                                                "/api/matches",
-                                                                "/api/matches/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                // Score APIs
+                                                .requestMatchers(HttpMethod.POST, "/api/scores/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.DELETE,
-                                                                "/api/matches",
-                                                                "/api/matches/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.PUT, "/api/scores/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                // =================================================
-                                                // SCORE WRITE ACCESS
-                                                // =================================================
+                                                .requestMatchers(HttpMethod.PATCH, "/api/scores/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.POST,
-                                                                "/api/scores/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.DELETE, "/api/scores/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.PUT,
-                                                                "/api/scores/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                // Innings scoring APIs
+                                                .requestMatchers(HttpMethod.POST, "/api/innings/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .requestMatchers(
-                                                                HttpMethod.DELETE,
-                                                                "/api/scores/**")
-                                                .hasAnyRole(
-                                                                "ADMIN",
-                                                                "ORGANIZER",
-                                                                "SCORER")
+                                                .requestMatchers(HttpMethod.PUT, "/api/innings/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                // =================================================
-                                                // EVERYTHING ELSE
-                                                // =================================================
+                                                .requestMatchers(HttpMethod.PATCH, "/api/innings/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                                .anyRequest()
-                                                .authenticated())
+                                                .requestMatchers(HttpMethod.DELETE, "/api/innings/**")
+                                                .hasAnyRole("ADMIN", "ORGANIZER", "SCORER")
 
-                                // -------------------------------------------------
-                                // AUTHENTICATION PROVIDER
-                                // -------------------------------------------------
+                                                // All remaining endpoints require authentication
+                                                .anyRequest().authenticated())
 
-                                .authenticationProvider(
-                                                authenticationProvider)
-
-                                // -------------------------------------------------
-                                // JWT FILTER
-                                // -------------------------------------------------
+                                .authenticationProvider(authenticationProvider)
 
                                 .addFilterBefore(
                                                 jwtAuthenticationFilter,

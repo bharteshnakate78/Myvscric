@@ -2,21 +2,28 @@ package mycric.service.impl;
 
 import mycric.dto.ScoreRequest;
 import mycric.entity.Innings;
-import mycric.entity.MatchBallRecord;
 import mycric.entity.Match;
+import mycric.entity.MatchBallRecord;
 import mycric.entity.Score;
-import mycric.entity.Team;
 import mycric.repository.InningsRepository;
 import mycric.repository.MatchBallRecordRepository;
 import mycric.repository.MatchRepository;
 import mycric.repository.ScoreRepository;
 import mycric.service.ScoreService;
+import mycric.service.TournamentAccessService;
 
 import org.springframework.stereotype.Service;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
 @Transactional
@@ -26,128 +33,201 @@ public class ScoreServiceImpl implements ScoreService {
         private final MatchRepository matchRepository;
         private final InningsRepository inningsRepository;
         private final MatchBallRecordRepository ballRecordRepository;
+        private final TournamentAccessService tournamentAccessService;
 
         public ScoreServiceImpl(
                         ScoreRepository scoreRepository,
                         MatchRepository matchRepository,
                         InningsRepository inningsRepository,
-                        MatchBallRecordRepository ballRecordRepository) {
+                        MatchBallRecordRepository ballRecordRepository,
+                        TournamentAccessService tournamentAccessService) {
 
                 this.scoreRepository = scoreRepository;
                 this.matchRepository = matchRepository;
                 this.inningsRepository = inningsRepository;
                 this.ballRecordRepository = ballRecordRepository;
+                this.tournamentAccessService = tournamentAccessService;
+        }
+
+        /*
+         * Keep anonymous/public scoreboard reads available. Authenticated
+         * ORGANIZER / SCORER accounts may only read their assigned tournaments.
+         */
+        private boolean isAssignedTournamentRole() {
+                Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+
+                if (authentication == null || !authentication.isAuthenticated()
+                                || "anonymousUser".equals(authentication.getPrincipal())) {
+                        return false;
+                }
+
+                return authentication.getAuthorities().stream()
+                                .map(GrantedAuthority::getAuthority)
+                                .map(authority -> authority == null ? "" : authority.toUpperCase())
+                                .map(authority -> authority.startsWith("ROLE_")
+                                                ? authority.substring(5)
+                                                : authority)
+                                .anyMatch(role -> "ORGANIZER".equals(role)
+                                                || "SCORER".equals(role));
+        }
+
+        private void assertCanReadMatch(Long matchId) {
+                Match match = findMatch(matchId);
+                if (isAssignedTournamentRole()) {
+                        if (match.getTournament() == null
+                                        || match.getTournament().getId() == null) {
+                                throw new AccessDeniedException("Match has no tournament");
+                        }
+                        tournamentAccessService.assertCanAccess(
+                                        match.getTournament().getId());
+                }
+        }
+
+        private void assertCanScoreMatch(Long matchId) {
+                Match match = findMatch(matchId);
+                if (match.getTournament() == null
+                                || match.getTournament().getId() == null) {
+                        throw new AccessDeniedException("Match has no tournament");
+                }
+                tournamentAccessService.assertCanScore(
+                                match.getTournament().getId());
+        }
+
+        private boolean canReadScore(Score score) {
+                if (score == null || score.getMatch() == null
+                                || score.getMatch().getTournament() == null
+                                || score.getMatch().getTournament().getId() == null) {
+                        return false;
+                }
+                try {
+                        if (isAssignedTournamentRole()) {
+                                tournamentAccessService.assertCanAccess(
+                                                score.getMatch().getTournament().getId());
+                        }
+                        return true;
+                } catch (AccessDeniedException denied) {
+                        return false;
+                }
         }
 
         // =========================================================
-        // SAVE SCORE
+        // BASIC CRUD
         // =========================================================
 
         @Override
         public Score saveScore(Score score) {
+                if (score == null || score.getMatch() == null
+                                || score.getMatch().getId() == null) {
+                        throw new IllegalArgumentException("Score must have a match");
+                }
+                assertCanScoreMatch(score.getMatch().getId());
                 return scoreRepository.save(score);
         }
-
-        // =========================================================
-        // GET ALL SCORES
-        // =========================================================
 
         @Override
         @Transactional(readOnly = true)
         public List<Score> getAllScores() {
-                return scoreRepository.findAll();
+                List<Score> scores = scoreRepository.findAll();
+                if (!isAssignedTournamentRole()) {
+                        return scores;
+                }
+                return scores.stream()
+                                .filter(this::canReadScore)
+                                .collect(Collectors.toList());
         }
-
-        // =========================================================
-        // GET SCORE BY MATCH
-        // =========================================================
 
         @Override
         @Transactional(readOnly = true)
         public Optional<Score> getScoreByMatch(Long matchId) {
-
-                if (matchId == null) {
-                        throw new IllegalArgumentException(
-                                        "Match ID is required");
-                }
-
+                requireId(matchId, "Match ID is required");
+                assertCanReadMatch(matchId);
                 return scoreRepository.findByMatchId(matchId);
         }
 
+        @Override
+        public void deleteScore(Long scoreId) {
+                requireId(scoreId, "Score ID is required");
+                Score score = scoreRepository.findById(scoreId)
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Score not found: " + scoreId));
+                if (score.getMatch() == null || score.getMatch().getId() == null) {
+                        throw new IllegalArgumentException("Score has no match");
+                }
+                assertCanScoreMatch(score.getMatch().getId());
+                scoreRepository.delete(score);
+        }
+
         // =========================================================
-        // CREATE SCORE
+        // BALL HISTORY (used when a live match is reopened)
         // =========================================================
 
         @Override
-        public Score createScore(
-                        Long matchId,
-                        ScoreRequest request) {
+        @Transactional(readOnly = true)
+        public List<MatchBallRecord> getBallHistory(Long matchId) {
+                requireId(matchId, "Match ID is required");
+                assertCanReadMatch(matchId);
+                return ballRecordRepository.findByMatchIdOrderByIdAsc(matchId);
+        }
 
-                if (matchId == null) {
-                        throw new IllegalArgumentException(
-                                        "Match ID is required");
-                }
+        // =========================================================
+        // ACTIVE PLAYERS
+        // =========================================================
 
+        @Override
+        public Score updateActivePlayers(Long matchId, ScoreRequest request) {
+                requireId(matchId, "Match ID is required");
                 if (request == null) {
-                        throw new IllegalArgumentException(
-                                        "Score request cannot be null");
+                        throw new IllegalArgumentException("Player details are required");
                 }
 
-                Match match = matchRepository.findById(matchId)
-                                .orElseThrow(() -> new IllegalArgumentException(
-                                                "Match not found: " + matchId));
+                assertCanScoreMatch(matchId);
+                Score score = findOrCreateScore(matchId);
 
-                /*
-                 * Make sure innings 1 exists.
-                 */
+                score.setStriker(cleanName(request.getStriker()));
+                score.setNonStriker(cleanName(request.getNonStriker()));
+                score.setBowler(cleanName(request.getBowler()));
+
+                return scoreRepository.save(score);
+        }
+
+        // =========================================================
+        // CREATE / UPDATE SCORE
+        // =========================================================
+
+        @Override
+        public Score createScore(Long matchId, ScoreRequest request) {
+                requireId(matchId, "Match ID is required");
+                if (request == null) {
+                        throw new IllegalArgumentException("Score request cannot be null");
+                }
+
+                assertCanScoreMatch(matchId);
+                Match match = findMatch(matchId);
+
+                // Make sure innings 1 exists.
                 getOrCreateInnings(match, 1);
 
-                Score score = scoreRepository
-                                .findByMatchId(matchId)
-                                .orElseGet(() -> {
-
-                                        Score created = new Score();
-                                        created.setMatch(match);
-
-                                        /*
-                                         * Depending on your Score entity,
-                                         * these values may already have defaults.
-                                         */
-                                        created.setRuns(0);
-                                        created.setWickets(0);
-                                        created.setOvers(0);
-
-                                        return created;
-                                });
-
+                Score score = findOrCreateScore(matchId);
                 applyRequest(score, request);
 
                 return scoreRepository.save(score);
         }
 
-        // =========================================================
-        // UPDATE SCORE
-        // =========================================================
-
         @Override
-        public Score updateScore(
-                        Long scoreId,
-                        ScoreRequest request) {
-
-                if (scoreId == null) {
-                        throw new IllegalArgumentException(
-                                        "Score ID is required");
-                }
-
+        public Score updateScore(Long scoreId, ScoreRequest request) {
+                requireId(scoreId, "Score ID is required");
                 if (request == null) {
-                        throw new IllegalArgumentException(
-                                        "Score request cannot be null");
+                        throw new IllegalArgumentException("Score request cannot be null");
                 }
 
-                Score score = scoreRepository
-                                .findById(scoreId)
+                Score score = scoreRepository.findById(scoreId)
                                 .orElseThrow(() -> new IllegalArgumentException(
                                                 "Score not found: " + scoreId));
+
+                if (score.getMatch() == null || score.getMatch().getId() == null) {
+                        throw new IllegalArgumentException("Score has no match");
+                }
+                assertCanScoreMatch(score.getMatch().getId());
 
                 applyRequest(score, request);
 
@@ -162,308 +242,229 @@ public class ScoreServiceImpl implements ScoreService {
         public Score recordBall(ScoreRequest request) {
 
                 if (request == null) {
-                        throw new IllegalArgumentException(
-                                        "Score request cannot be null");
+                        throw new IllegalArgumentException("Score request cannot be null");
                 }
-
                 if (request.getMatchId() == null) {
-                        throw new IllegalArgumentException(
-                                        "Match ID is required");
+                        throw new IllegalArgumentException("Match ID is required");
                 }
 
                 Long matchId = request.getMatchId();
-
-                Match match = matchRepository.findById(matchId)
-                                .orElseThrow(() -> new IllegalArgumentException(
-                                                "Match not found: " + matchId));
-
-                /*
-                 * =====================================================
-                 * FIND CURRENT INNINGS
-                 * =====================================================
-                 */
+                assertCanScoreMatch(matchId);
+                Match match = findMatch(matchId);
 
                 Innings innings = inningsRepository
                                 .findTopByMatch_IdOrderByInningsNumberDesc(matchId)
                                 .orElseGet(() -> getOrCreateInnings(match, 1));
 
-                /*
-                 * =====================================================
-                 * CURRENT SCORE
-                 * =====================================================
-                 */
+                // ---- rules: bowler / batter restrictions (per innings) ----
+                List<MatchBallRecord> inningsBalls = getInningsBalls(matchId, innings.getInningsNumber());
+                validateBowler(innings, inningsBalls, request.getBowler());
+                validateBatters(inningsBalls, request);
 
-                Score score = scoreRepository
-                                .findByMatchId(matchId)
-                                .orElseGet(() -> {
+                Score score = findOrCreateScore(matchId);
 
-                                        Score created = new Score();
-
-                                        created.setMatch(match);
-                                        created.setRuns(0);
-                                        created.setWickets(0);
-                                        created.setOvers(0);
-
-                                        return created;
-                                });
-
-                /*
-                 * =====================================================
-                 * RUNS
-                 * =====================================================
-                 */
-
+                // ---- runs ----
                 int runs = request.getRuns();
+                score.setRuns(safeInt(score.getRuns()) + runs);
+                innings.setRuns(safeInt(innings.getRuns()) + runs);
 
-                int newRuns = safeInt(score.getRuns()) + runs;
-
-                score.setRuns(newRuns);
-
-                /*
-                 * =====================================================
-                 * WICKET
-                 * =====================================================
-                 */
-
+                // ---- wicket ----
                 if (request.isWicket()) {
-
-                        score.setWickets(
-                                        safeInt(score.getWickets()) + 1);
-
-                        innings.setWickets(
-                                        safeInt(innings.getWickets()) + 1);
+                        score.setWickets(safeInt(score.getWickets()) + 1);
+                        innings.setWickets(safeInt(innings.getWickets()) + 1);
                 }
 
-                /*
-                 * =====================================================
-                 * UPDATE INNINGS RUNS
-                 * =====================================================
-                 */
-
-                innings.setRuns(
-                                safeInt(innings.getRuns()) + runs);
-
-                /*
-                 * =====================================================
-                 * LEGAL BALL
-                 * =====================================================
-                 *
-                 * Wide and no-ball are NOT legal balls.
-                 */
-
-                boolean legalBall;
-
-                if (request.getLegalBall() != null) {
-                        legalBall = request.getLegalBall();
-                } else {
-                        String ballType = request.getBallType() == null
-                                        ? ""
-                                        : request.getBallType().toUpperCase();
-
-                        legalBall = !ballType.startsWith("WD")
-                                        && !ballType.startsWith("NB")
-                                        && !ballType.startsWith("WIDE")
-                                        && !ballType.startsWith("NO_BALL");
-                }
+                // ---- legal ball (wide / no-ball are NOT legal) ----
+                boolean legalBall = request.getLegalBall() != null
+                                ? request.getLegalBall()
+                                : !isExtraBall(request.getBallType());
 
                 if (legalBall) {
-
                         int balls = safeInt(innings.getBalls()) + 1;
 
-                        /*
-                         * =================================================
-                         * OVER COMPLETED
-                         * =================================================
-                         */
-
                         if (balls >= 6) {
-
-                                int completedOvers = safeInt(innings.getOvers()) + 1;
-
-                                innings.setOvers(completedOvers);
-
+                                innings.setOvers(safeInt(innings.getOvers()) + 1);
                                 innings.setBalls(0);
-
                         } else {
-
                                 innings.setBalls(balls);
                         }
                 }
 
-                /*
-                 * =====================================================
-                 * STATUS
-                 * =====================================================
-                 */
-
                 innings.setStatus("LIVE");
 
-                /*
-                 * =====================================================
-                 * SCORE OVERS
-                 * =====================================================
-                 *
-                 * Keep Score entity compatible with existing frontend.
-                 */
+                // Keep Score entity compatible with existing frontend (2.3 = 2 overs 3 balls).
+                score.setOvers(toOversNotation(innings.getOvers(), innings.getBalls()));
 
-                float scoreOvers = innings.getOvers()
-                                + (innings.getBalls() / 10.0f);
-
-                score.setOvers(scoreOvers);
-
-                /*
-                 * =====================================================
-                 * SAVE BOTH
-                 * =====================================================
-                 */
+                // Current players on the Score entity
+                score.setStriker(cleanName(request.getStriker()));
+                score.setNonStriker(cleanName(request.getNonStriker()));
+                score.setBowler(cleanName(request.getBowler()));
 
                 inningsRepository.save(innings);
 
-                // Persist per-delivery batting/bowling details so registered
-                // player career stats can be updated when the match is completed.
+                // ---- persist the delivery (needed for stats and undo) ----
                 MatchBallRecord delivery = new MatchBallRecord();
                 delivery.setMatchId(matchId);
-                delivery.setInningsNumber(innings.getInningsNumber() == null ? 1 : innings.getInningsNumber());
+                delivery.setInningsNumber(
+                                innings.getInningsNumber() == null ? 1 : innings.getInningsNumber());
                 delivery.setStrikerName(cleanName(request.getStriker()));
                 delivery.setNonStrikerName(cleanName(request.getNonStriker()));
                 delivery.setBowlerName(cleanName(request.getBowler()));
-                delivery.setBattingTeamId(innings.getBattingTeam() == null ? null : innings.getBattingTeam().getId());
-                delivery.setBowlingTeamId(innings.getBowlingTeam() == null ? null : innings.getBowlingTeam().getId());
+                delivery.setBattingTeamId(
+                                innings.getBattingTeam() == null ? null : innings.getBattingTeam().getId());
+                delivery.setBowlingTeamId(
+                                innings.getBowlingTeam() == null ? null : innings.getBowlingTeam().getId());
+
                 int batterRuns = request.getBatsmanRuns() == null
-                                ? (isExtraBall(request.getBallType()) ? 0 : Math.max(0, request.getRuns()))
+                                ? (isExtraBall(request.getBallType()) ? 0 : Math.max(0, runs))
                                 : Math.max(0, request.getBatsmanRuns());
+
                 delivery.setBatsmanRuns(batterRuns);
+                delivery.setTeamRuns(Math.max(0, runs));
+                delivery.setBallType(request.getBallType());
+                delivery.setLegalBall(legalBall);
+                delivery.setDescription(request.getDescription());
                 delivery.setWicket(request.isWicket());
                 delivery.setWicketType(request.getWicketType());
+                delivery.setDismissedBatter(
+                                request.isWicket() ? resolveDismissedBatter(request) : null);
+
                 ballRecordRepository.save(delivery);
 
                 return scoreRepository.save(score);
         }
 
-        // =========================================================
-        // RECORD WICKET
-        // =========================================================
-
         @Override
-        public Score recordWicket(
-                        ScoreRequest request) {
-
+        public Score recordWicket(ScoreRequest request) {
                 request.setWicket(true);
-
                 return recordBall(request);
         }
 
-        // =========================================================
-        // RECORD WIDE
-        // =========================================================
-
         @Override
-        public Score recordWide(
-                        ScoreRequest request) {
-
+        public Score recordWide(ScoreRequest request) {
                 request.setBallType("WIDE");
-
                 return recordBall(request);
         }
 
-        // =========================================================
-        // RECORD NO BALL
-        // =========================================================
-
         @Override
-        public Score recordNoBall(
-                        ScoreRequest request) {
-
+        public Score recordNoBall(ScoreRequest request) {
                 request.setBallType("NO_BALL");
-
                 return recordBall(request);
         }
 
-        // =========================================================
-        // WIDE + WICKET
-        // =========================================================
-
         @Override
-        public Score recordWideWicket(
-                        ScoreRequest request) {
-
+        public Score recordWideWicket(ScoreRequest request) {
                 request.setBallType("WIDE");
                 request.setWicket(true);
-
                 return recordBall(request);
         }
-
-        // =========================================================
-        // NO BALL + WICKET
-        // =========================================================
 
         @Override
-        public Score recordNoBallWicket(
-                        ScoreRequest request) {
-
+        public Score recordNoBallWicket(ScoreRequest request) {
                 request.setBallType("NO_BALL");
                 request.setWicket(true);
-
                 return recordBall(request);
         }
 
         // =========================================================
-        // UNDO
+        // UNDO LAST BALL
         // =========================================================
 
         @Override
         public Score undoLastBall(Long matchId) {
+                requireId(matchId, "Match ID is required");
+                assertCanScoreMatch(matchId);
 
-                if (matchId == null) {
-                        throw new IllegalArgumentException(
-                                        "Match ID is required");
+                Innings innings = inningsRepository
+                                .findTopByMatch_IdOrderByInningsNumberDesc(matchId)
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Innings not found for match: " + matchId));
+
+                List<MatchBallRecord> records = ballRecordRepository.findByMatchIdOrderByIdAsc(matchId);
+
+                if (records == null || records.isEmpty()) {
+                        throw new IllegalArgumentException("No delivery available to undo");
                 }
 
-                return getScoreByMatch(matchId)
+                MatchBallRecord lastBall = records.get(records.size() - 1);
+
+                // Never undo a delivery from an earlier innings.
+                if (lastBall.getInningsNumber() == null
+                                || !lastBall.getInningsNumber().equals(innings.getInningsNumber())) {
+                        throw new IllegalArgumentException(
+                                        "No delivery available to undo in the current innings");
+                }
+
+                // ---- restore innings ----
+                int restoredRuns = Math.max(0,
+                                safeInt(innings.getRuns()) - safeInt(lastBall.getTeamRuns()));
+                int restoredWickets = Math.max(0,
+                                safeInt(innings.getWickets()) - (lastBall.isWicket() ? 1 : 0));
+
+                int totalLegalBalls = safeInt(innings.getOvers()) * 6 + safeInt(innings.getBalls());
+                if (lastBall.isLegalBall()) {
+                        totalLegalBalls = Math.max(0, totalLegalBalls - 1);
+                }
+                int restoredOvers = totalLegalBalls / 6;
+                int restoredBalls = totalLegalBalls % 6;
+
+                innings.setRuns(restoredRuns);
+                innings.setWickets(restoredWickets);
+                innings.setOvers(restoredOvers);
+                innings.setBalls(restoredBalls);
+                innings.setStatus("LIVE");
+                inningsRepository.save(innings);
+
+                // ---- restore score ----
+                Score score = scoreRepository.findByMatchId(matchId)
                                 .orElseThrow(() -> new IllegalArgumentException(
-                                                "Score not found for match: "
-                                                                + matchId));
+                                                "Score not found for match: " + matchId));
+
+                score.setRuns(restoredRuns);
+                score.setWickets(restoredWickets);
+                score.setOvers(toOversNotation(restoredOvers, restoredBalls));
+                score.setStriker(cleanName(lastBall.getStrikerName()));
+                score.setNonStriker(cleanName(lastBall.getNonStrikerName()));
+                score.setBowler(cleanName(lastBall.getBowlerName()));
+
+                // ---- delete the delivery ----
+                ballRecordRepository.delete(lastBall);
+                ballRecordRepository.flush();
+
+                return scoreRepository.save(score);
         }
 
         // =========================================================
-        // RESET SCORE
+        // RESET
         // =========================================================
 
         @Override
         public Score resetScore(Long scoreId) {
+                requireId(scoreId, "Score ID is required");
 
-                if (scoreId == null) {
-                        throw new IllegalArgumentException(
-                                        "Score ID is required");
-                }
-
-                Score score = scoreRepository
-                                .findById(scoreId)
+                Score score = scoreRepository.findById(scoreId)
                                 .orElseThrow(() -> new IllegalArgumentException(
                                                 "Score not found: " + scoreId));
+
+                if (score.getMatch() == null || score.getMatch().getId() == null) {
+                        throw new IllegalArgumentException("Score has no match");
+                }
+                assertCanScoreMatch(score.getMatch().getId());
 
                 score.setRuns(0);
                 score.setWickets(0);
                 score.setOvers(0);
 
-                /*
-                 * Reset corresponding innings as well.
-                 */
-
-                if (score.getMatch() != null &&
-                                score.getMatch().getId() != null) {
-
+                // Reset corresponding innings as well.
+                if (score.getMatch() != null && score.getMatch().getId() != null) {
                         inningsRepository
-                                        .findTopByMatch_IdOrderByInningsNumberDesc(
-                                                        score.getMatch().getId())
+                                        .findTopByMatch_IdOrderByInningsNumberDesc(score.getMatch().getId())
                                         .ifPresent(innings -> {
-
                                                 innings.setRuns(0);
                                                 innings.setWickets(0);
                                                 innings.setOvers(0);
                                                 innings.setBalls(0);
                                                 innings.setStatus("LIVE");
-
                                                 inningsRepository.save(innings);
                                         });
                 }
@@ -473,20 +474,10 @@ public class ScoreServiceImpl implements ScoreService {
 
         @Override
         public Score resetForNewInnings(Long matchId) {
-                if (matchId == null) {
-                        throw new IllegalArgumentException("Match ID is required");
-                }
+                requireId(matchId, "Match ID is required");
+                assertCanScoreMatch(matchId);
 
-                Score score = scoreRepository.findByMatchId(matchId)
-                                .orElseGet(() -> {
-                                        Match match = matchRepository.findById(matchId)
-                                                        .orElseThrow(() -> new IllegalArgumentException(
-                                                                        "Match not found: " + matchId));
-
-                                        Score created = new Score();
-                                        created.setMatch(match);
-                                        return created;
-                                });
+                Score score = findOrCreateScore(matchId);
 
                 score.setRuns(0);
                 score.setWickets(0);
@@ -499,57 +490,46 @@ public class ScoreServiceImpl implements ScoreService {
         }
 
         // =========================================================
-        // GET OR CREATE INNINGS
+        // PRIVATE HELPERS
         // =========================================================
 
-        private Innings getOrCreateInnings(
-                        Match match,
-                        int inningsNumber) {
+        private Match findMatch(Long matchId) {
+                return matchRepository.findById(matchId)
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Match not found: " + matchId));
+        }
 
-                Long matchId = match.getId();
+        private Score findOrCreateScore(Long matchId) {
+                return scoreRepository.findByMatchId(matchId).orElseGet(() -> {
+                        Score created = new Score();
+                        created.setMatch(findMatch(matchId));
+                        created.setRuns(0);
+                        created.setWickets(0);
+                        created.setOvers(0);
+                        return created;
+                });
+        }
+
+        private Innings getOrCreateInnings(Match match, int inningsNumber) {
 
                 Optional<Innings> existing = inningsRepository
-                                .findByMatch_IdAndInningsNumber(
-                                                matchId,
-                                                inningsNumber);
+                                .findByMatch_IdAndInningsNumber(match.getId(), inningsNumber);
 
                 if (existing.isPresent()) {
                         return existing.get();
                 }
 
                 Innings innings = new Innings();
-
                 innings.setMatch(match);
                 innings.setInningsNumber(inningsNumber);
 
-                /*
-                 * =====================================================
-                 * TEAM ASSIGNMENT
-                 * =====================================================
-                 */
-
                 if (inningsNumber == 1) {
-
-                        innings.setBattingTeam(
-                                        match.getTeamA());
-
-                        innings.setBowlingTeam(
-                                        match.getTeamB());
-
+                        innings.setBattingTeam(match.getTeamA());
+                        innings.setBowlingTeam(match.getTeamB());
                 } else {
-
-                        innings.setBattingTeam(
-                                        match.getTeamB());
-
-                        innings.setBowlingTeam(
-                                        match.getTeamA());
+                        innings.setBattingTeam(match.getTeamB());
+                        innings.setBowlingTeam(match.getTeamA());
                 }
-
-                /*
-                 * =====================================================
-                 * DEFAULT VALUES
-                 * =====================================================
-                 */
 
                 innings.setRuns(0);
                 innings.setWickets(0);
@@ -561,33 +541,124 @@ public class ScoreServiceImpl implements ScoreService {
                 return inningsRepository.save(innings);
         }
 
-        // =========================================================
-        // APPLY REQUEST
-        // =========================================================
-
-        private void applyRequest(
-                        Score score,
-                        ScoreRequest request) {
-
+        private void applyRequest(Score score, ScoreRequest request) {
                 if (request.getStriker() != null) {
-                        score.setStriker(
-                                        request.getStriker());
+                        score.setStriker(request.getStriker());
                 }
-
                 if (request.getNonStriker() != null) {
-                        score.setNonStriker(
-                                        request.getNonStriker());
+                        score.setNonStriker(request.getNonStriker());
                 }
-
                 if (request.getBowler() != null) {
-                        score.setBowler(
-                                        request.getBowler());
+                        score.setBowler(request.getBowler());
                 }
         }
 
         // =========================================================
-        // SAFE INTEGER
+        // CRICKET RULE VALIDATION
         // =========================================================
+
+        private List<MatchBallRecord> getInningsBalls(Long matchId, Integer inningsNumber) {
+                int no = inningsNumber == null ? 1 : inningsNumber;
+                return ballRecordRepository.findByMatchIdOrderByIdAsc(matchId).stream()
+                                .filter(r -> r.getInningsNumber() != null && r.getInningsNumber() == no)
+                                .collect(Collectors.toList());
+        }
+
+        /**
+         * The same bowler cannot bowl two consecutive overs.
+         * Compares against the bowler of the last legal ball of the previous over.
+         */
+        private void validateBowler(Innings innings, List<MatchBallRecord> balls, String bowlerName) {
+                String bowler = cleanName(bowlerName);
+                int completedOvers = safeInt(innings.getOvers());
+
+                if (bowler == null || completedOvers == 0) {
+                        return;
+                }
+
+                int lastBallOfPreviousOver = completedOvers * 6 - 1;
+                int legalCount = 0;
+
+                for (MatchBallRecord r : balls) {
+                        if (!r.isLegalBall()) {
+                                continue;
+                        }
+                        if (legalCount == lastBallOfPreviousOver) {
+                                if (bowler.equalsIgnoreCase(cleanName(r.getBowlerName()))) {
+                                        throw new IllegalArgumentException(
+                                                        bowler + " bowled the previous over and cannot bowl "
+                                                                        + "two consecutive overs");
+                                }
+                                return;
+                        }
+                        legalCount++;
+                }
+        }
+
+        /**
+         * A dismissed batter cannot bat again in the same innings.
+         * Super over is a separate innings, so players may bat again there.
+         */
+        private void validateBatters(List<MatchBallRecord> balls, ScoreRequest request) {
+                String striker = cleanName(request.getStriker());
+                String nonStriker = cleanName(request.getNonStriker());
+
+                if (striker != null && striker.equalsIgnoreCase(nonStriker)) {
+                        throw new IllegalArgumentException(
+                                        "Striker and non-striker cannot be the same player");
+                }
+
+                Set<String> out = new HashSet<>();
+                for (MatchBallRecord r : balls) {
+                        if (!r.isWicket()) {
+                                continue;
+                        }
+                        String name = cleanName(r.getDismissedBatter());
+                        if (name == null) {
+                                name = cleanName(r.getStrikerName()); // older records
+                        }
+                        if (name != null) {
+                                out.add(name.toLowerCase());
+                        }
+                }
+
+                if (striker != null && out.contains(striker.toLowerCase())) {
+                        throw new IllegalArgumentException(
+                                        striker + " is already out and cannot bat again in this innings");
+                }
+                if (nonStriker != null && out.contains(nonStriker.toLowerCase())) {
+                        throw new IllegalArgumentException(
+                                        nonStriker + " is already out and cannot bat again in this innings");
+                }
+
+                if (request.isWicket()) {
+                        String dismissed = resolveDismissedBatter(request);
+                        if (dismissed != null
+                                        && !dismissed.equalsIgnoreCase(striker)
+                                        && !dismissed.equalsIgnoreCase(nonStriker)) {
+                                throw new IllegalArgumentException(
+                                                "Dismissed batter must be the striker or non-striker");
+                        }
+                }
+        }
+
+        /**
+         * Dismissed batter defaults to the striker (run-outs can name the non-striker).
+         */
+        private String resolveDismissedBatter(ScoreRequest request) {
+                String dismissed = cleanName(request.getDismissedBatter());
+                return dismissed != null ? dismissed : cleanName(request.getStriker());
+        }
+
+        private void requireId(Long id, String message) {
+                if (id == null) {
+                        throw new IllegalArgumentException(message);
+                }
+        }
+
+        private float toOversNotation(Integer overs, Integer balls) {
+                return safeInt(overs) + (safeInt(balls) / 10.0f);
+        }
 
         private String cleanName(String value) {
                 return value == null || value.isBlank() ? null : value.trim();
@@ -602,613 +673,4 @@ public class ScoreServiceImpl implements ScoreService {
         private int safeInt(Integer value) {
                 return value == null ? 0 : value;
         }
-
-        // =========================================================
-        // SAFE FLOAT
-        // =========================================================
-
-        private float safeFloat(Float value) {
-                return value == null ? 0.0f : value;
-        }
-
-        @Override
-        public void deleteScore(Long scoreId) {
-                if (scoreId == null)
-                        throw new IllegalArgumentException("Score ID is required");
-                if (!scoreRepository.existsById(scoreId))
-                        throw new IllegalArgumentException("Score not found: " + scoreId);
-                scoreRepository.deleteById(scoreId);
-        }
-
 }
-
-// package mycric.service.impl;
-
-// import mycric.dto.ScoreRequest;
-// import mycric.entity.Innings;
-// import mycric.entity.Match;
-// import mycric.entity.Score;
-// import mycric.entity.Team;
-// import mycric.repository.InningsRepository;
-// import mycric.repository.MatchRepository;
-// import mycric.repository.ScoreRepository;
-// import mycric.service.ScoreService;
-
-// import org.springframework.stereotype.Service;
-// import org.springframework.transaction.annotation.Transactional;
-
-// import java.util.List;
-// import java.util.Optional;
-
-// @Service
-// @Transactional
-// public class ScoreServiceImpl implements ScoreService {
-
-// private final ScoreRepository scoreRepository;
-// private final MatchRepository matchRepository;
-// private final InningsRepository inningsRepository;
-
-// public ScoreServiceImpl(
-// ScoreRepository scoreRepository,
-// MatchRepository matchRepository,
-// InningsRepository inningsRepository) {
-
-// this.scoreRepository = scoreRepository;
-// this.matchRepository = matchRepository;
-// this.inningsRepository = inningsRepository;
-// }
-
-// // =========================================================
-// // SAVE SCORE
-// // =========================================================
-
-// @Override
-// public Score saveScore(Score score) {
-// return scoreRepository.save(score);
-// }
-
-// // =========================================================
-// // GET ALL SCORES
-// // =========================================================
-
-// @Override
-// @Transactional(readOnly = true)
-// public List<Score> getAllScores() {
-// return scoreRepository.findAll();
-// }
-
-// // =========================================================
-// // GET SCORE BY MATCH
-// // =========================================================
-
-// @Override
-// @Transactional(readOnly = true)
-// public Optional<Score> getScoreByMatch(Long matchId) {
-
-// if (matchId == null) {
-// throw new IllegalArgumentException(
-// "Match ID is required");
-// }
-
-// return scoreRepository.findByMatchId(matchId);
-// }
-
-// // =========================================================
-// // CREATE SCORE
-// // =========================================================
-
-// @Override
-// public Score createScore(
-// Long matchId,
-// ScoreRequest request) {
-
-// if (matchId == null) {
-// throw new IllegalArgumentException(
-// "Match ID is required");
-// }
-
-// if (request == null) {
-// throw new IllegalArgumentException(
-// "Score request cannot be null");
-// }
-
-// Match match = matchRepository.findById(matchId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Match not found: " + matchId));
-
-// /*
-// * Make sure innings 1 exists.
-// */
-// getOrCreateInnings(match, 1);
-
-// Score score = scoreRepository
-// .findByMatchId(matchId)
-// .orElseGet(() -> {
-
-// Score created = new Score();
-// created.setMatch(match);
-
-// /*
-// * Depending on your Score entity,
-// * these values may already have defaults.
-// */
-// created.setRuns(0);
-// created.setWickets(0);
-// created.setOvers(0);
-
-// return created;
-// });
-
-// applyRequest(score, request);
-
-// return scoreRepository.save(score);
-// }
-
-// // =========================================================
-// // UPDATE SCORE
-// // =========================================================
-
-// @Override
-// public Score updateScore(
-// Long scoreId,
-// ScoreRequest request) {
-
-// if (scoreId == null) {
-// throw new IllegalArgumentException(
-// "Score ID is required");
-// }
-
-// if (request == null) {
-// throw new IllegalArgumentException(
-// "Score request cannot be null");
-// }
-
-// Score score = scoreRepository
-// .findById(scoreId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Score not found: " + scoreId));
-
-// applyRequest(score, request);
-
-// return scoreRepository.save(score);
-// }
-
-// // =========================================================
-// // RECORD BALL
-// // =========================================================
-
-// @Override
-// public Score recordBall(ScoreRequest request) {
-
-// if (request == null) {
-// throw new IllegalArgumentException(
-// "Score request cannot be null");
-// }
-
-// if (request.getMatchId() == null) {
-// throw new IllegalArgumentException(
-// "Match ID is required");
-// }
-
-// Long matchId = request.getMatchId();
-
-// Match match = matchRepository.findById(matchId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Match not found: " + matchId));
-
-// /*
-// * =====================================================
-// * FIND CURRENT INNINGS
-// * =====================================================
-// */
-
-// Innings innings = inningsRepository
-// .findTopByMatch_IdOrderByInningsNumberDesc(matchId)
-// .orElseGet(() -> getOrCreateInnings(match, 1));
-
-// /*
-// * =====================================================
-// * CURRENT SCORE
-// * =====================================================
-// */
-
-// Score score = scoreRepository
-// .findByMatchId(matchId)
-// .orElseGet(() -> {
-
-// Score created = new Score();
-
-// created.setMatch(match);
-// created.setRuns(0);
-// created.setWickets(0);
-// created.setOvers(0);
-
-// return created;
-// });
-
-// /*
-// * =====================================================
-// * RUNS
-// * =====================================================
-// */
-
-// int runs = request.getRuns();
-
-// int newRuns = safeInt(score.getRuns()) + runs;
-
-// score.setRuns(newRuns);
-
-// /*
-// * =====================================================
-// * WICKET
-// * =====================================================
-// */
-
-// if (request.isWicket()) {
-
-// score.setWickets(
-// safeInt(score.getWickets()) + 1);
-
-// innings.setWickets(
-// safeInt(innings.getWickets()) + 1);
-// }
-
-// /*
-// * =====================================================
-// * UPDATE INNINGS RUNS
-// * =====================================================
-// */
-
-// innings.setRuns(
-// safeInt(innings.getRuns()) + runs);
-
-// /*
-// * =====================================================
-// * LEGAL BALL
-// * =====================================================
-// *
-// * Wide and no-ball are NOT legal balls.
-// */
-
-// boolean legalBall;
-
-// if (request.getLegalBall() != null) {
-// legalBall = request.getLegalBall();
-// } else {
-// String ballType = request.getBallType() == null
-// ? ""
-// : request.getBallType().toUpperCase();
-
-// legalBall = !ballType.startsWith("WD")
-// && !ballType.startsWith("NB")
-// && !ballType.startsWith("WIDE")
-// && !ballType.startsWith("NO_BALL");
-// }
-
-// if (legalBall) {
-
-// int balls = safeInt(innings.getBalls()) + 1;
-
-// /*
-// * =================================================
-// * OVER COMPLETED
-// * =================================================
-// */
-
-// if (balls >= 6) {
-
-// int completedOvers = safeInt(innings.getOvers()) + 1;
-
-// innings.setOvers(completedOvers);
-
-// innings.setBalls(0);
-
-// } else {
-
-// innings.setBalls(balls);
-// }
-// }
-
-// /*
-// * =====================================================
-// * STATUS
-// * =====================================================
-// */
-
-// innings.setStatus("LIVE");
-
-// /*
-// * =====================================================
-// * SCORE OVERS
-// * =====================================================
-// *
-// * Keep Score entity compatible with existing frontend.
-// */
-
-// float scoreOvers = innings.getOvers()
-// + (innings.getBalls() / 10.0f);
-
-// score.setOvers(scoreOvers);
-
-// /*
-// * =====================================================
-// * SAVE BOTH
-// * =====================================================
-// */
-
-// inningsRepository.save(innings);
-
-// return scoreRepository.save(score);
-// }
-
-// // =========================================================
-// // RECORD WICKET
-// // =========================================================
-
-// @Override
-// public Score recordWicket(
-// ScoreRequest request) {
-
-// request.setWicket(true);
-
-// return recordBall(request);
-// }
-
-// // =========================================================
-// // RECORD WIDE
-// // =========================================================
-
-// @Override
-// public Score recordWide(
-// ScoreRequest request) {
-
-// request.setBallType("WIDE");
-
-// return recordBall(request);
-// }
-
-// // =========================================================
-// // RECORD NO BALL
-// // =========================================================
-
-// @Override
-// public Score recordNoBall(
-// ScoreRequest request) {
-
-// request.setBallType("NO_BALL");
-
-// return recordBall(request);
-// }
-
-// // =========================================================
-// // WIDE + WICKET
-// // =========================================================
-
-// @Override
-// public Score recordWideWicket(
-// ScoreRequest request) {
-
-// request.setBallType("WIDE");
-// request.setWicket(true);
-
-// return recordBall(request);
-// }
-
-// // =========================================================
-// // NO BALL + WICKET
-// // =========================================================
-
-// @Override
-// public Score recordNoBallWicket(
-// ScoreRequest request) {
-
-// request.setBallType("NO_BALL");
-// request.setWicket(true);
-
-// return recordBall(request);
-// }
-
-// // =========================================================
-// // UNDO
-// // =========================================================
-
-// @Override
-// public Score undoLastBall(Long matchId) {
-
-// if (matchId == null) {
-// throw new IllegalArgumentException(
-// "Match ID is required");
-// }
-
-// return getScoreByMatch(matchId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Score not found for match: "
-// + matchId));
-// }
-
-// // =========================================================
-// // RESET SCORE
-// // =========================================================
-
-// @Override
-// public Score resetScore(Long scoreId) {
-
-// if (scoreId == null) {
-// throw new IllegalArgumentException(
-// "Score ID is required");
-// }
-
-// Score score = scoreRepository
-// .findById(scoreId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Score not found: " + scoreId));
-
-// score.setRuns(0);
-// score.setWickets(0);
-// score.setOvers(0);
-
-// /*
-// * Reset corresponding innings as well.
-// */
-
-// if (score.getMatch() != null &&
-// score.getMatch().getId() != null) {
-
-// inningsRepository
-// .findTopByMatch_IdOrderByInningsNumberDesc(
-// score.getMatch().getId())
-// .ifPresent(innings -> {
-
-// innings.setRuns(0);
-// innings.setWickets(0);
-// innings.setOvers(0);
-// innings.setBalls(0);
-// innings.setStatus("LIVE");
-
-// inningsRepository.save(innings);
-// });
-// }
-
-// return scoreRepository.save(score);
-// }
-
-// @Override
-// public Score resetForNewInnings(Long matchId) {
-// if (matchId == null) {
-// throw new IllegalArgumentException("Match ID is required");
-// }
-
-// Score score = scoreRepository.findByMatchId(matchId)
-// .orElseGet(() -> {
-// Match match = matchRepository.findById(matchId)
-// .orElseThrow(() -> new IllegalArgumentException(
-// "Match not found: " + matchId));
-
-// Score created = new Score();
-// created.setMatch(match);
-// return created;
-// });
-
-// score.setRuns(0);
-// score.setWickets(0);
-// score.setOvers(0);
-// score.setStriker(null);
-// score.setNonStriker(null);
-// score.setBowler(null);
-
-// return scoreRepository.save(score);
-// }
-
-// // =========================================================
-// // GET OR CREATE INNINGS
-// // =========================================================
-
-// private Innings getOrCreateInnings(
-// Match match,
-// int inningsNumber) {
-
-// Long matchId = match.getId();
-
-// Optional<Innings> existing = inningsRepository
-// .findByMatch_IdAndInningsNumber(
-// matchId,
-// inningsNumber);
-
-// if (existing.isPresent()) {
-// return existing.get();
-// }
-
-// Innings innings = new Innings();
-
-// innings.setMatch(match);
-// innings.setInningsNumber(inningsNumber);
-
-// /*
-// * =====================================================
-// * TEAM ASSIGNMENT
-// * =====================================================
-// */
-
-// if (inningsNumber == 1) {
-
-// innings.setBattingTeam(
-// match.getTeamA());
-
-// innings.setBowlingTeam(
-// match.getTeamB());
-
-// } else {
-
-// innings.setBattingTeam(
-// match.getTeamB());
-
-// innings.setBowlingTeam(
-// match.getTeamA());
-// }
-
-// /*
-// * =====================================================
-// * DEFAULT VALUES
-// * =====================================================
-// */
-
-// innings.setRuns(0);
-// innings.setWickets(0);
-// innings.setOvers(0);
-// innings.setBalls(0);
-// innings.setTarget(null);
-// innings.setStatus("LIVE");
-
-// return inningsRepository.save(innings);
-// }
-
-// // =========================================================
-// // APPLY REQUEST
-// // =========================================================
-
-// private void applyRequest(
-// Score score,
-// ScoreRequest request) {
-
-// if (request.getStriker() != null) {
-// score.setStriker(
-// request.getStriker());
-// }
-
-// if (request.getNonStriker() != null) {
-// score.setNonStriker(
-// request.getNonStriker());
-// }
-
-// if (request.getBowler() != null) {
-// score.setBowler(
-// request.getBowler());
-// }
-// }
-
-// // =========================================================
-// // SAFE INTEGER
-// // =========================================================
-
-// private int safeInt(Integer value) {
-// return value == null ? 0 : value;
-// }
-
-// // =========================================================
-// // SAFE FLOAT
-// // =========================================================
-
-// private float safeFloat(Float value) {
-// return value == null ? 0.0f : value;
-// }
-
-// @Override
-// public void deleteScore(Long scoreId) {
-// if (scoreId == null) throw new IllegalArgumentException("Score ID is
-// required");
-// if (!scoreRepository.existsById(scoreId)) throw new
-// IllegalArgumentException("Score not found: " + scoreId);
-// scoreRepository.deleteById(scoreId);
-// }
-
-// }
